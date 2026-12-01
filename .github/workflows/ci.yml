@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    # Bot commits of the state file must not trigger CI.
+    # Bot commits of state files must not trigger CI. targets.json is not
+    # ignored: a test validates the committed config.
     paths-ignore:
-      - 'last_response.json'
+      - 'state/**'
       - '**.md'
   pull_request:
   workflow_dispatch:

@@ -11,7 +11,7 @@ permissions:
   contents: write
 
 # Manual and scheduled runs must not overlap, otherwise both commit
-# last_response.json and one push is rejected.
+# state/ and one push is rejected.
 concurrency:
   group: poll
   cancel-in-progress: false
@@ -19,7 +19,7 @@ concurrency:
 jobs:
   poll:
     runs-on: ubuntu-latest
-    # A normal run takes seconds (~30s with PAGE_MAX=30); default is 6 hours.
+    # A normal run takes seconds (~30s with pagination.max=30); default is 6 hours.
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -29,8 +29,8 @@ jobs:
         uses: actions/cache@v6
         with:
           path: poller
-          # main_test.go included so a test-only change still runs the tests.
-          key: poller-${{ hashFiles('main.go', 'main_test.go', 'go.mod', 'go.sum') }}
+          # Test files included so a test-only change still runs the tests.
+          key: poller-${{ hashFiles('main.go', 'internal/**/*.go', 'go.mod', 'go.sum') }}
 
       - name: Set up Go (only if source changed)
         if: steps.cache.outputs.cache-hit != 'true'
@@ -41,7 +41,7 @@ jobs:
 
       - name: Vet and test
         if: steps.cache.outputs.cache-hit != 'true'
-        run: go vet . && go test .
+        run: go vet . ./internal/... && go test . ./internal/...
 
       - name: Compile binary
         if: steps.cache.outputs.cache-hit != 'true'
@@ -51,30 +51,39 @@ jobs:
 
       - name: Run poller
         env:
-          # Non-sensitive config lives in repository variables (vars), not
-          # secrets: values stay visible/editable in the UI and are not masked
-          # as *** in logs, which makes debugging selectors possible.
-          TARGET_ENDPOINT: ${{ vars.TARGET_ENDPOINT }}
-          TRACK_PATH: ${{ vars.TRACK_PATH }}
-          TRACK_FIELDS: ${{ vars.TRACK_FIELDS }}
-          PAGE_MAX: ${{ vars.PAGE_MAX }}
-          PAGE_PARAM: ${{ vars.PAGE_PARAM }}
-          PAGE_ITEM_PATH: ${{ vars.PAGE_ITEM_PATH }}
-          # Credentials stay in secrets. REQUEST_HEADERS may carry auth headers.
+          # Optional, defaults to targets.json.
+          TARGETS_FILE: ${{ vars.TARGETS_FILE }}
+          # Values for ${NAME} placeholders in targets.json headers.
+          TARGET_SECRETS: ${{ secrets.TARGET_SECRETS }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          REQUEST_HEADERS: ${{ secrets.REQUEST_HEADERS }}
         run: ./poller
 
-      - name: Commit updated response
+      - name: Commit updated state
+        # Also after a failed run: other targets may have saved new state.
+        if: success() || failure()
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add last_response.json
+          git add -A state/
           # Rebase first: main may have moved since checkout, and a rejected
           # push would lose the new state.
           git diff --cached --quiet || {
-            git commit -m "update last_response.json"
+            git commit -m "update state"
             git pull --rebase
             git push
           }
+
+      - name: Keepalive
+        # GitHub disables scheduled workflows after 60 days without repository
+        # activity, and state commits happen only when something changes.
+        if: success() || failure()
+        env:
+          KEEPALIVE_DAYS: ${{ vars.KEEPALIVE_DAYS || '14' }}
+        run: |
+          idle_days=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
+          if [ "$idle_days" -ge "$KEEPALIVE_DAYS" ]; then
+            git commit --allow-empty -m "keepalive"
+            git pull --rebase
+            git push
+          fi

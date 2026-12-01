@@ -1,0 +1,10 @@
+[
+  {
+    "name": "opera-december-concerts",
+    "endpoint": "https://opera.com.ua/afisha?month=01-12-2026",
+    "format": "html",
+    "track_path": ".item:has(.bay a):has(.title a:matches((?i)концерт))",
+    "track_fields": [".date", ".row_date b:first-of-type", ".title a", ".bay a@href"],
+    "pagination": { "max": 3, "item_path": ".right_part .title a" }
+  }
+]

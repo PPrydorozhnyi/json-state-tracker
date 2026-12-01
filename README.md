@@ -1,43 +1,108 @@
 # State Tracker
 
-A lightweight tool that polls a JSON API or HTML page, extracts values at a configurable path, and sends a Telegram notification when the set of values changes (new items appear or existing ones disappear).
+A lightweight tool that polls JSON APIs, HTML pages or XML feeds, extracts values at a configurable path, and sends a Telegram notification when the set of values changes (new items appear or existing ones disappear). One run can track several completely different sites.
 
 Works anywhere: run it locally with cron, launchd, Task Scheduler, or any other scheduler — or fork this repo and let GitHub Actions handle it for free.
 
 ## How it works
 
-1. Fetches a response from `TARGET_ENDPOINT` (JSON or HTML)
-2. Extracts values using `TRACK_PATH` — a [gjson](https://github.com/tidwall/gjson) path for JSON, or a CSS selector for HTML
-3. Compares the extracted set against the previously saved state
+For every target in `targets.json`:
+
+1. Fetches the `endpoint` (JSON, HTML or XML), page by page if `pagination` is set
+2. Extracts values using `track_path` — a [gjson](https://github.com/tidwall/gjson) path for JSON, a CSS selector for HTML, an XPath for XML
+3. Compares the extracted set against the previously saved state in `state/<name>.json`
 4. Sends a Telegram message listing added/removed values (if any)
-5. Saves the new set to `last_response.json`
+5. Saves the new set, but only after the message went out (see [Safety guards](#safety-guards))
+
+Targets run one after another. A failing target is reported to Telegram and doesn't stop the others; the run then exits with code 1.
 
 ## Configuration
 
-All configuration is done via environment variables. When running on GitHub Actions (Settings > Secrets and variables > Actions), credentials go to **secrets** (`TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, `REQUEST_HEADERS`) and everything else to **variables** (`TARGET_ENDPOINT`, `TRACK_PATH`, `TRACK_FIELDS`, `PAGE_MAX`, `PAGE_PARAM`, `PAGE_ITEM_PATH`). Variables stay readable in the UI and are not masked in logs, which helps debugging selectors.
+### targets.json
 
-### Required
+Targets live in `targets.json` in the repo root (another path can be set with `TARGETS_FILE`). The file is required and is a JSON array:
 
-| Variable | Description |
+```json
+[
+  {
+    "name": "opera-december-concerts",
+    "endpoint": "https://opera.com.ua/afisha?month=01-12-2026",
+    "format": "html",
+    "track_path": ".item:has(.bay a):has(.title a:matches((?i)концерт))",
+    "track_fields": [".date", ".row_date b:first-of-type", ".title a", ".bay a@href"],
+    "headers": { "Cookie": "${OPERA_COOKIE}" },
+    "pagination": { "max": 20, "param": "page", "item_path": ".right_part .title a" },
+    "guard": { "confirm_runs": 2, "max_removed_ratio": 0.8 }
+  }
+]
+```
+
+| Field | Required | Description |
+|---|---|---|
+| `name` | yes | Unique, `[a-z0-9-]+`. Used in messages and as the state file name `state/<name>.json` |
+| `endpoint` | yes | Absolute `http(s)` URL to poll |
+| `track_path` | yes | gjson path (JSON), CSS selector (HTML) or XPath (XML) extracting the values to track. For HTML append `@attr` to extract an attribute instead of text |
+| `format` | no | `html`, `json`, `xml` or `auto` (default). `auto` detects from the `Content-Type` header (see [Formats](#formats)) |
+| `track_fields` | no | HTML/XML only. Selectors evaluated inside each `track_path` match, joined into one record (see [Composite records](#composite-records)) |
+| `headers` | no | Extra HTTP headers; override the browser defaults. Values may contain `${NAME}` secret placeholders |
+| `pagination.max` | with `pagination` | Max number of pages to fetch, `>= 1` (see [Pagination](#pagination)) |
+| `pagination.param` | no | Page query parameter name. Default `page` |
+| `pagination.item_path` | no | Unfiltered path matching all items on a page, used only to detect the last page. Default `track_path` |
+| `guard.confirm_runs` | no | Runs in a row a suspicious result must repeat before it is accepted. Default `2` |
+| `guard.max_removed_ratio` | no | Treat a scan as suspicious when more than this share of saved values disappears, e.g. `0.8`. Default `0` (off; only "everything gone" is suspicious) |
+
+The config is validated before anything is fetched. Unknown fields (e.g. a typo like `trak_path`) and invalid values fail the run with a message listing every problem.
+
+### Environment variables
+
+| Variable | Required | Description |
+|---|---|---|
+| `TELEGRAM_BOT_TOKEN` | yes | Telegram bot token (from [@BotFather](https://t.me/BotFather)) |
+| `TELEGRAM_CHAT_ID` | yes | Telegram chat/group ID to send notifications to |
+| `TARGET_SECRETS` | no | JSON object with values for `${NAME}` placeholders (see below) |
+| `TARGETS_FILE` | no | Path to the targets file. Default `targets.json` |
+| `MASK_SECRETS` | no | Set to `false` to stop printing `::add-mask::` lines (see below). Default `true` |
+
+### Secrets in headers: TARGET_SECRETS
+
+`targets.json` is committed, so secret header values (cookies, auth tokens) are referenced as `${NAME}` placeholders:
+
+```json
+"headers": {
+  "Referer": "https://opera.com.ua/",
+  "Cookie": "${OPERA_COOKIE}",
+  "Authorization": "${KONTRAMARKA_AUTH}"
+}
+```
+
+Values come from `TARGET_SECRETS`, one flat JSON object holding all of them, so adding a site doesn't need a workflow change:
+
+```json
+{
+  "OPERA_COOKIE": "session=abc123; cf_clearance=xyz",
+  "KONTRAMARKA_AUTH": "Bearer eyJhbGciOi..."
+}
+```
+
+A name missing from `TARGET_SECRETS` is looked up in the environment; a name found in neither fails the config load, so a typo never sends a literal `${NAME}` header.
+
+**Log masking.** GitHub Actions masks a secret only as the whole string, so a single value from inside `TARGET_SECRETS` could show up unmasked in logs. At startup the tool prints `::add-mask::<value>` for every value, which makes GitHub mask each one individually. Outside GitHub Actions these lines would print the values in plain text, so for local runs set `MASK_SECRETS=false`.
+
+## Formats
+
+With `format` unset (or `auto`) the parser is chosen from the `Content-Type` header:
+
+| Content-Type | Format |
 |---|---|
-| `TARGET_ENDPOINT` | Full URL to poll (JSON API or HTML page) |
-| `TELEGRAM_BOT_TOKEN` | Telegram bot token (from [@BotFather](https://t.me/BotFather)) |
-| `TELEGRAM_CHAT_ID` | Telegram chat/group ID to send notifications to |
-| `TRACK_PATH` | gjson path (JSON) or CSS selector (HTML) that extracts the values to track. Append `@attr` to extract an attribute instead of text (see below) |
+| `text/html`, `application/xhtml+xml` | HTML |
+| `application/json`, `text/json`, `*+json` | JSON |
+| `application/xml`, `text/xml`, `*+xml` (RSS, Atom) | XML |
 
-### Optional
+Any other type (e.g. `text/plain`, a missing header) fails the run instead of guessing, because a wrong parser silently extracts nothing. Set `format` explicitly for such servers. A JSON body that isn't valid JSON (e.g. a maintenance HTML page) fails too.
 
-| Variable | Description |
-|---|---|
-| `REQUEST_HEADERS` | JSON object of HTTP headers to include in the request (see below) |
-| `PAGE_MAX` | Enables pagination when set to an integer `>= 1`; max number of pages to fetch (see [Pagination](#pagination)) |
-| `PAGE_PARAM` | Page query parameter name. Default `page` |
-| `PAGE_ITEM_PATH` | Unfiltered path matching all items on a page, used only to detect the last page. Default `TRACK_PATH` |
-| `TRACK_FIELDS` | HTML only. JSON array of selectors evaluated inside each `TRACK_PATH` match; their values are joined into one record (see [Composite records](#composite-records)) |
+## track_path examples (JSON)
 
-## TRACK_PATH examples (JSON)
-
-The `TRACK_PATH` variable uses [gjson syntax](https://github.com/tidwall/gjson/blob/master/SYNTAX.md) when the response is JSON. The `#` operator iterates arrays.
+`track_path` uses [gjson syntax](https://github.com/tidwall/gjson/blob/master/SYNTAX.md) when the response is JSON. The `#` operator iterates arrays.
 
 Given this API response:
 
@@ -51,7 +116,7 @@ Given this API response:
 }
 ```
 
-| TRACK_PATH | Extracted values |
+| track_path | Extracted values |
 |---|---|
 | `events.#.event_date` | `2026-03-15`, `2026-04-01`, `2026-05-20` |
 | `events.#.id` | `1`, `2`, `3` |
@@ -61,13 +126,13 @@ For nested structures like `{"data": {"items": [...]}}`, use `data.items.#.field
 
 See the full [gjson path syntax documentation](https://github.com/tidwall/gjson/blob/master/SYNTAX.md) for advanced queries, filtering, and modifiers.
 
-## TRACK_PATH examples (HTML)
+## track_path examples (HTML)
 
-When the response is HTML (auto-detected from the `Content-Type` header), `TRACK_PATH` is a CSS selector. The tool finds all matching elements and collects their trimmed text content.
+For HTML, `track_path` is a CSS selector. The tool finds all matching elements and collects their text content. Whitespace is normalized (trimmed, runs of spaces and newlines collapsed to one space), so reindented markup doesn't show up as changes.
 
 Append `@attr` to extract an attribute value instead of text:
 
-| TRACK_PATH | What it extracts |
+| track_path | What it extracts |
 |---|---|
 | `.title a` | text content of each `<a>` inside `.title` |
 | `.title a@href` | `href` attribute of each `<a>` inside `.title` |
@@ -81,9 +146,12 @@ Append `@attr` to extract an attribute value instead of text:
 </div>
 ```
 
-```bash
-export TARGET_ENDPOINT="https://opera.com.ua/afisha?month=01-03-2026"
-export TRACK_PATH=".right_part .title a"
+```json
+{
+  "name": "opera-march",
+  "endpoint": "https://opera.com.ua/afisha?month=01-03-2026",
+  "track_path": ".right_part .title a"
+}
 ```
 
 **Example — tracking event dates on kontramarka.ua:**
@@ -93,11 +161,15 @@ export TRACK_PATH=".right_part .title a"
 <div class="spoiler showDate-2026-03-06">...</div>
 ```
 
-```bash
-export TARGET_ENDPOINT="https://kontramarka.ua/uk/vesilla-figaro-72721.html"
-export TRACK_PATH="div[class*=showDate-]@class"
-# extracts: "spoiler showDate-2026-03-05", "spoiler showDate-2026-03-06"
+```json
+{
+  "name": "figaro-dates",
+  "endpoint": "https://kontramarka.ua/uk/vesilla-figaro-72721.html",
+  "track_path": "div[class*=showDate-]@class"
+}
 ```
+
+Extracts `"spoiler showDate-2026-03-05"`, `"spoiler showDate-2026-03-06"`.
 
 **Example — tracking theatre listings on kontramarka.ua:**
 
@@ -107,21 +179,27 @@ export TRACK_PATH="div[class*=showDate-]@class"
 </a>
 ```
 
-```bash
-export TARGET_ENDPOINT="https://kontramarka.ua/uk/theatre/nacionalnaa-opera-18.html?page=0&date=week&genre="
-export TRACK_PATH=".block-info__title span[itemprop=name]"
+```json
+{
+  "name": "national-opera-week",
+  "endpoint": "https://kontramarka.ua/uk/theatre/nacionalnaa-opera-18.html?page=0&date=week&genre=",
+  "track_path": ".block-info__title span[itemprop=name]"
+}
 ```
 
 **Example — only concerts in December on kontramarka.ua (case-insensitive text filter):**
 
 Use the `:matches(regex)` pseudo-class to keep only elements whose text matches a regular expression. `(?i)` makes it case-insensitive, and since the regex is unanchored, any text before or after the word is allowed — so `(?i)концерт` matches "Новорічний концерт", "КОНЦЕРТ до дня Святого Миколая", "Гала-концерт", "Концерту" etc.
 
-```bash
-export TARGET_ENDPOINT='https://kontramarka.ua/uk/theatre/nacionalnaa-opera-18.html?page=0&date=01.12.2026%2C31.12.2026&genre='
-export TRACK_PATH='.block-info__title span[itemprop=name]:matches((?i)концерт)'
+```json
+{
+  "name": "december-concerts",
+  "endpoint": "https://kontramarka.ua/uk/theatre/nacionalnaa-opera-18.html?page=0&date=01.12.2026%2C31.12.2026&genre=",
+  "track_path": ".block-info__title span[itemprop=name]:matches((?i)концерт)"
+}
 ```
 
-Use `:containsOwn("text")` / `:contains("text")` for a plain case-sensitive substring match instead of a regex. Wrap values containing `&` or `(` in single quotes.
+Use `:containsOwn("text")` / `:contains("text")` for a plain case-sensitive substring match instead of a regex. Inside JSON, escape the quotes: `":containsOwn(\"Придбати квиток\")"`.
 
 **Example — Dynamo Kyiv tickets (exclude archived events):**
 
@@ -136,33 +214,60 @@ Archived listings use `card--archive` on the outer card; upcoming events use the
 </div>
 ```
 
-```bash
-export TARGET_ENDPOINT="https://fc-dynamo-kyiv.ticketsbox.com/"
-export TRACK_PATH=".card:not(.card--archive) .card--content a"
+```json
+{
+  "name": "dynamo-tickets",
+  "endpoint": "https://fc-dynamo-kyiv.ticketsbox.com/",
+  "track_path": ".card:not(.card--archive) .card--content a"
+}
 ```
 
 Use your browser's DevTools (Inspect Element) to find the right CSS selector for any page.
 
+## track_path examples (XML: RSS, Atom)
+
+For XML, `track_path` and `track_fields` are [XPath](https://developer.mozilla.org/en-US/docs/Web/XML/XPath) expressions. Attributes are selected with XPath's own `@attr` syntax.
+
+```xml
+<rss version="2.0"><channel>
+  <item>
+    <title>Кармен</title>
+    <link>https://opera.example/karmen</link>
+    <pubDate>Fri, 19 Dec 2026 15:00:00 +0200</pubDate>
+  </item>
+</channel></rss>
+```
+
+| track_path | What it extracts |
+|---|---|
+| `//item/title` | text of each RSS item title |
+| `//item/link` | each RSS item link |
+| `//entry/link/@href` | `href` attribute of each Atom entry link |
+
+With `track_fields`, fields are XPaths relative to each match: `"track_path": "//item", "track_fields": ["pubDate", "title"]` gives `"Fri, 19 Dec 2026 15:00:00 +0200 | Кармен"`.
+
 ## Pagination
 
-Set `PAGE_MAX` to scan a paginated listing page by page. The tool requests `page=0`, `page=1`, ... (the `PAGE_PARAM` query parameter is overwritten if present in `TARGET_ENDPOINT`, added otherwise) and merges `TRACK_PATH` matches from all pages into one set.
+Set `pagination` to scan a paginated listing page by page. The tool requests `page=0`, `page=1`, ... (the `pagination.param` query parameter is overwritten if present in `endpoint`, added otherwise) and merges `track_path` matches from all pages into one set.
 
 Pagination stops when any of these happens:
 
-- the page has no `PAGE_ITEM_PATH` items (past the last page)
-- the page has exactly the same items as the previous one (site repeats the last page for out-of-range numbers)
-- the request fails (on page 0 this is a fatal error)
-- `PAGE_MAX` pages have been fetched
+- the page has no `item_path` items (past the last page)
+- the page has exactly the same items as the previous one (site repeats the last page for out-of-range numbers). One exception: a repeat at page 1 is skipped, not treated as the end, because sites numbered from 1 often serve page 1 for `page=0` too
+- the request fails (on page 0 this fails the target; later pages give a [partial scan](#safety-guards))
+- `pagination.max` pages have been fetched
 
-A page with zero `TRACK_PATH` matches does **not** stop pagination. That is why `PAGE_ITEM_PATH` exists: when `TRACK_PATH` filters items (e.g. with `:matches(...)`), set `PAGE_ITEM_PATH` to the same selector without the filter.
+A page with zero `track_path` matches does **not** stop pagination. That is why `item_path` exists: when `track_path` filters items (e.g. with `:matches(...)`), set `item_path` to the same selector without the filter.
 
 **Example — December concerts on opera.com.ua across all pages:**
 
-```bash
-export TARGET_ENDPOINT='https://opera.com.ua/afisha?month=01-12-2026'
-export TRACK_PATH='.right_part .title a:matches((?i)концерт)'
-export PAGE_ITEM_PATH='.right_part .title a'
-export PAGE_MAX=20
+```json
+{
+  "name": "opera-december",
+  "endpoint": "https://opera.com.ua/afisha?month=01-12-2026",
+  "track_path": ".right_part .title a:matches((?i)концерт)",
+  "pagination": { "max": 20, "item_path": ".right_part .title a" }
+}
 ```
 
 **Example — December concerts on opera.com.ua that have tickets on sale:**
@@ -178,35 +283,40 @@ Each event block has a `.bay` div with a "Придбати квиток" link wh
 
 Add `:has(...)` to the concert filter, so a title is kept only when its name matches **and** its block contains that link:
 
-```bash
-export TARGET_ENDPOINT='https://opera.com.ua/afisha?month=01-12-2026'
-export TRACK_PATH='.right_part:has(.bay a:containsOwn("Придбати квиток")) .title a:matches((?i)концерт)'
-export PAGE_ITEM_PATH='.right_part .title a'
-export PAGE_MAX=20
+```json
+{
+  "name": "opera-december-on-sale",
+  "endpoint": "https://opera.com.ua/afisha?month=01-12-2026",
+  "track_path": ".right_part:has(.bay a:containsOwn(\"Придбати квиток\")) .title a:matches((?i)концерт)",
+  "pagination": { "max": 20, "item_path": ".right_part .title a" }
+}
 ```
 
 Use `.right_part:has(.bay a)` instead if any link inside `.bay` is enough, regardless of its text.
 
 **Example — all concerts on kontramarka.ua:**
 
-```bash
-export TARGET_ENDPOINT='https://kontramarka.ua/uk/concert?date=&genre='
-export TRACK_PATH='.block-info__title span[itemprop=name]'
-export PAGE_MAX=30
+```json
+{
+  "name": "kontramarka-concerts",
+  "endpoint": "https://kontramarka.ua/uk/concert?date=&genre=",
+  "track_path": ".block-info__title span[itemprop=name]",
+  "pagination": { "max": 30 }
+}
 ```
 
 ## Composite records
 
-By default each `TRACK_PATH` match gives one value (e.g. an event title). The same show on two dates then collapses into a single record, and a new date is never reported. Build each record from several elements instead.
+By default each `track_path` match gives one value (e.g. an event title). The same show on two dates then collapses into a single record, and a new date is never reported. Build each record from several elements instead.
 
-### HTML: `TRACK_FIELDS`
+### HTML and XML: `track_fields`
 
-Point `TRACK_PATH` at the whole item (e.g. the event card) and list the parts to combine in `TRACK_FIELDS` — a JSON array of selectors evaluated **inside each match**. Non-empty values are joined with ` | `.
+Point `track_path` at the whole item (e.g. the event card) and list the parts to combine in `track_fields` — selectors evaluated **inside each match**. Non-empty values are joined with ` | `.
 
-- Each field supports the `@attr` suffix.
+- Each HTML field supports the `@attr` suffix (XML fields use XPath `@attr`). A bare `@attr` (no selector, e.g. `@data-date`) reads the attribute of the matched container itself.
 - A field matching several elements contributes all of them, space-separated.
 - A field with no match is skipped; an item with no field values is skipped.
-- Filter on the container with `:has(...)`, since `TRACK_PATH` now selects the card, not the title.
+- Filter on the container with `:has(...)`, since `track_path` now selects the card, not the title.
 
 **Example — opera.com.ua concerts with tickets on sale, one record per performance:**
 
@@ -218,28 +328,33 @@ Point `TRACK_PATH` at the whole item (e.g. the event card) and list the parts to
   </div>
   <div class="right_part">
     <div class="title"><a href="...">Новорічно-Різдвяний концерт</a></div>
-    <div class="bay"><a href="...">Придбати квиток</a></div>
+    <div class="bay"><a href="https://widget.mticket.com.ua/...">Придбати квиток</a></div>
   </div>
 </div>
 ```
 
-```bash
-export TARGET_ENDPOINT='https://opera.com.ua/afisha?month=01-12-2026'
-export TRACK_PATH='.item:has(.bay a):has(.title a:matches((?i)концерт))'
-export TRACK_FIELDS='[".date", ".row_date b:first-of-type", ".title a"]'
-export PAGE_ITEM_PATH='.right_part .title a'
-export PAGE_MAX=20
-# extracts:
-#   "06/12 | 15:00 | Концерт до Дня Святого Миколая"
-#   "19/12 | 15:00 | Новорічно-Різдвяний концерт"
-#   "20/12 | 17:00 | Новорічно-Різдвяний концерт"
+```json
+{
+  "name": "opera-december-concerts",
+  "endpoint": "https://opera.com.ua/afisha?month=01-12-2026",
+  "track_path": ".item:has(.bay a):has(.title a:matches((?i)концерт))",
+  "track_fields": [".date", ".row_date b:first-of-type", ".title a", ".bay a@href"],
+  "pagination": { "max": 20, "item_path": ".right_part .title a" }
+}
 ```
 
-The start time is included because the same date can repeat too (e.g. two performances on one day).
+Extracts, for example:
+
+```
+06/12 | 15:00 | Концерт до Дня Святого Миколая | https://widget.mticket.com.ua/...
+19/12 | 15:00 | Новорічно-Різдвяний концерт | https://widget.mticket.com.ua/...
+```
+
+The start time is included because the same date can repeat too (e.g. two performances on one day). The ticket link makes the record unique per event, but note that a changed link is reported as one value removed and one added.
 
 ### JSON: gjson multipaths
 
-No extra setting needed — a gjson [multipath](https://github.com/tidwall/gjson/blob/master/SYNTAX.md#multipaths) builds a composite value per array element.
+No `track_fields` needed (and not allowed with `"format": "json"`) — a gjson [multipath](https://github.com/tidwall/gjson/blob/master/SYNTAX.md#multipaths) builds a composite value per array element.
 
 ```json
 {
@@ -250,49 +365,71 @@ No extra setting needed — a gjson [multipath](https://github.com/tidwall/gjson
 }
 ```
 
-| TRACK_PATH | Extracted values |
+| track_path | Extracted values |
 |---|---|
 | `events.#.title` | `New Year Gala` (one record, duplicates collapse) |
 | `events.#.{event_date,title}` | `{"event_date":"2026-12-19","title":"New Year Gala"}`, `{"event_date":"2026-12-20","title":"New Year Gala"}` |
 | `events.#.{date:event_date,name:title}` | `{"date":"2026-12-19","name":"New Year Gala"}`, `{"date":"2026-12-20","name":"New Year Gala"}` |
 
-**Note:** switching an existing tracker to composite records changes the value format, so the first run reports every old value as removed and every new one as added. Delete `last_response.json` first to avoid that one noisy message.
+**Note:** switching an existing target to a different record format (composite records, other fields) changes the values, so the first run reports every old value as removed and every new one as added. Delete `state/<name>.json` first to avoid that one noisy message.
 
-## REQUEST_HEADERS format
+## Safety guards
 
-A JSON object where keys are header names and values are header values:
+The saved state is the only memory of what was already reported, so the tool refuses to overwrite it with results that look broken:
 
-```bash
-export REQUEST_HEADERS='{
-  "Accept": "application/json",
-  "Referer": "https://example.com",
-  "User-Agent": "Mozilla/5.0 ..."
-}'
-```
+- **Fetch failure** — the state is kept, the error is sent to Telegram, and the next scheduled run simply tries again. There are no in-run retries; the schedule is the retry.
+- **Telegram failure** — the state is saved only after the change message was delivered. If sending fails, the next run detects and sends the same change again.
+- **Suspicious result** — when every saved value disappears at once (or more than `guard.max_removed_ratio` of them), that usually means a broken selector, a changed layout or a block page, not real removals. The state is kept, one warning is sent, and the result is written to `state/<name>.pending.json`. Only when the same result repeats `guard.confirm_runs` runs in a row (default 2) it is accepted and reported as removals. If the page recovers in between, the pending result is dropped.
+- **Partial scan** — when a page after the first one fails, values on the unfetched pages would look removed. The tool reports only the **added** values and saves the union of old and new. On a first run (no state yet) nothing is saved.
+- **Response size** — bodies above 10 MB fail the target instead of being cut, since a truncated page would look like removals.
 
-Omit this variable entirely if no custom headers are needed.
+## Requests and blocking
+
+Requests carry a Chrome-like header set (`User-Agent`, `Accept`, `Accept-Language`, `Sec-Fetch-*`, `sec-ch-ua*`) and a cookie jar, so cookies set by the first page are sent with the following ones. This passes basic WAF rules that block Go's default client. Any header in a target's `headers` overrides the default.
+
+Cloudflare Bot Management checks the TLS fingerprint and runs a JavaScript challenge, which headers can't pass. Such responses (`cf-mitigated: challenge`) fail with a clear "cloudflare challenge" error. GitHub Actions runners use datacenter IPs that Cloudflare often flags; running from a home IP may work where Actions doesn't.
+
+## Telegram messages
+
+Messages are prefixed with the target name, e.g. `[opera-december-concerts] State changed: ...`. Long change lists are split into several messages marked `(1/3)`, `(2/3)`, ... instead of being truncated. Link previews are disabled.
 
 ## Running locally
 
 ### Build and run once
 
 ```bash
-export TARGET_ENDPOINT="https://api.example.com/events"
 export TELEGRAM_BOT_TOKEN="123456:ABC..."
 export TELEGRAM_CHAT_ID="-100123456789"
-export TRACK_PATH="events.#.event_date"
+export TARGET_SECRETS='{"OPERA_COOKIE": "session=abc"}'  # only if targets.json uses ${...}
+export MASK_SECRETS=false                                # local runs: don't print secret values
 
 go build -o poller .
 ./poller
 ```
 
+### Code layout
+
+`main.go` in the root only wires signals and calls `tracker.Run`. All logic lives in `internal/tracker`:
+
+| File | Responsibility |
+|---|---|
+| `run.go` | Run all targets, report failures |
+| `target.go` | Config model, defaults, validation |
+| `config.go` | Load `targets.json`, resolve and mask secrets |
+| `fetch.go` | HTTP requests, browser headers, format detection |
+| `paginate.go` | Single-page and paginated scans |
+| `extract.go` | HTML / JSON / XML value extraction |
+| `tracker.go`, `guard.go` | Per-target flow and safety guards |
+| `state.go` | Atomic state file read/write |
+| `notify.go` | Diff, message formatting and splitting, Telegram |
+
 ### Run tests
 
 ```bash
-go test .
+go test ./...
 ```
 
-Unit tests cover config parsing, extraction (HTML selectors, `TRACK_FIELDS`, gjson paths), the state file, and pagination against a local `httptest` server — no network needed.
+Unit tests cover config parsing and validation (including the committed `targets.json`), extraction (HTML selectors, `track_fields`, gjson paths, XPath), format detection, the state file, the safety guards, Telegram messages, and pagination against a local `httptest` server — no network needed.
 
 `cmd/approve` and `cmd/notifications` are separate helper scripts, run with `go run ./cmd/approve` / `go run ./cmd/notifications`.
 
@@ -330,15 +467,22 @@ Create `~/Library/LaunchAgents/com.state-tracker.plist` and load it with `launch
 
 ## Running on GitHub Actions
 
-This repo includes a workflow at `.github/workflows/poll.yml` that runs on a schedule and commits the state file back to the repo.
+This repo includes a workflow at `.github/workflows/poll.yml` that runs on a schedule and commits `state/` back to the repo.
 
 ### Setup
 
 1. Fork this repository
-2. Go to **Settings > Secrets and variables > Actions**
-3. **Secrets** tab: add `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, optionally `REQUEST_HEADERS`
-4. **Variables** tab: add `TARGET_ENDPOINT`, `TRACK_PATH`, optionally `TRACK_FIELDS`, `PAGE_MAX`, `PAGE_PARAM`, `PAGE_ITEM_PATH`
-5. The workflow will start running on schedule automatically
+2. Edit `targets.json` with your targets
+3. Go to **Settings > Secrets and variables > Actions**
+4. **Secrets** tab: add `TELEGRAM_BOT_TOKEN`, `TELEGRAM_CHAT_ID`, and `TARGET_SECRETS` if `targets.json` uses `${...}` placeholders
+5. **Variables** tab (optional): `TARGETS_FILE`, `KEEPALIVE_DAYS`
+6. The workflow will start running on schedule automatically
+
+State is committed even when some target failed, so the other targets keep their progress.
+
+### Keepalive
+
+GitHub disables scheduled workflows in repositories without activity for 60 days, and state commits only happen when something changes. When the last commit is older than `KEEPALIVE_DAYS` (variable, default 14), the workflow pushes an empty `keepalive` commit.
 
 ### Adjust the schedule
 
@@ -374,3 +518,13 @@ Either:
 
 - **Disable the workflow**: Actions > Poll endpoint > three-dot menu > Disable workflow
 - **Remove the schedule trigger**: delete the `schedule` block from `poll.yml`, keeping only `workflow_dispatch` for manual runs
+
+## Migrating from the env-variable setup
+
+Earlier versions were configured with `TARGET_ENDPOINT`, `TRACK_PATH`, `TRACK_FIELDS`, `PAGE_MAX`, `PAGE_PARAM`, `PAGE_ITEM_PATH`, `REQUEST_HEADERS` and stored state in `last_response.json`. These are no longer read:
+
+1. Move each setting into a `targets.json` entry (`TARGET_ENDPOINT` → `endpoint`, `TRACK_PATH` → `track_path`, `PAGE_*` → `pagination.*`)
+2. `git mv last_response.json state/<name>.json` to keep the reported history
+3. Delete the old variables and secrets in GitHub
+
+Whitespace in HTML values is now normalized. If old values contained line breaks or repeated spaces, expect one run reporting them as removed and re-added.
