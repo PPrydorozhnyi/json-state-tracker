@@ -7,6 +7,7 @@ import (
 	"log"
 	"net/url"
 	"regexp"
+	"slices"
 )
 
 const (
@@ -54,6 +55,7 @@ type Target struct {
 	ImagePath   string            `json:"image_path,omitempty"` // photo of each item, never part of the state
 	statePath   string            // derived from Name by the loader, not configured
 	TrackFields []string          `json:"track_fields,omitempty"`
+	ItemKey     []string          `json:"item_key,omitempty"` // identifies an item, so edited fields are reported as changes
 	Guard       Guard             `json:"guard,omitzero"`
 }
 
@@ -94,8 +96,11 @@ func (t *Target) validate() error {
 	if t.TrackPath == "" {
 		errs = append(errs, errors.New("track_path is required"))
 	}
-	if t.Format == FormatJSON && len(t.TrackFields) > 0 {
-		errs = append(errs, errors.New("track_fields is not supported for json, use a gjson multipath in track_path"))
+	if len(t.ItemKey) > 0 && len(t.TrackFields) == 0 {
+		errs = append(errs, errors.New("item_key needs track_fields, since changes are compared field by field"))
+	}
+	if slices.Contains(t.ItemKey, "") || slices.Contains(t.TrackFields, "") {
+		errs = append(errs, errors.New("item_key and track_fields must not contain empty paths"))
 	}
 	if _, attr := parseHTMLPath(t.ImagePath); t.Format == FormatHTML && t.ImagePath != "" && attr == "" {
 		errs = append(errs, fmt.Errorf("image_path %q must end with @attr for html, e.g. img@src", t.ImagePath))

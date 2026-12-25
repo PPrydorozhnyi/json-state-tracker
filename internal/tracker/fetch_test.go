@@ -153,7 +153,7 @@ func TestFetchDocumentFormats(t *testing.T) {
 			if tt.wantErr {
 				return
 			}
-			got, err := doc.extract(tt.track, nil)
+			got, err := doc.extract(tt.track)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -18,11 +18,11 @@ func trackTarget(ctx context.Context, t *Target, notify notifyFunc) error {
 	if err != nil {
 		return fmt.Errorf("fetch failed: %w", err)
 	}
-	if len(scan.values) == 0 {
+	if len(scan.items) == 0 {
 		t.logf("warning: track_path %q matched 0 values", t.TrackPath)
 	}
 
-	oldSet, err := loadSet(t.statePath)
+	oldItems, err := loadState(t)
 	if errors.Is(err, fs.ErrNotExist) {
 		return saveBaseline(ctx, t, scan, notify)
 	}
@@ -31,13 +31,13 @@ func trackTarget(ctx context.Context, t *Target, notify notifyFunc) error {
 	}
 
 	if scan.partialErr != nil {
-		return applyPartialScan(ctx, t, oldSet, scan, notify)
+		return applyPartialScan(ctx, t, oldItems, scan, notify)
 	}
-	isAccepted, err := confirmScan(ctx, t, oldSet, scan.values, notify)
+	isAccepted, err := confirmScan(ctx, t, oldItems, scan.items, notify)
 	if err != nil || !isAccepted {
 		return err
 	}
-	if err := applyChanges(ctx, t, oldSet, scan, notify); err != nil {
+	if err := applyChanges(ctx, t, oldItems, scan, notify); err != nil {
 		return err
 	}
 	return removeFile(pendingPath(t.statePath))
@@ -50,59 +50,68 @@ func saveBaseline(ctx context.Context, t *Target, scan scanResult, notify notify
 		t.logf("partial scan on first run, baseline not saved")
 		return notify(ctx, message{text: fmt.Sprintf("[%s] Partial scan of %s (%v), baseline not saved.", t.Name, t.Endpoint, scan.partialErr)})
 	}
-	t.logf("first run, saving baseline of %d values", len(scan.values))
-	photos, rest := photoMessages(t, "Baseline", slices.Sorted(maps.Keys(scan.values)), scan.images)
+	t.logf("first run, saving baseline of %d values", len(scan.items))
+	photos, rest := photoMessages(t, "Baseline", sortedItems(scan.items))
 
 	var text strings.Builder
-	fmt.Fprintf(&text, "[%s] First run, baseline of %d values: %s\n", t.Name, len(scan.values), t.Endpoint)
+	fmt.Fprintf(&text, "[%s] First run, baseline of %d values: %s\n", t.Name, len(scan.items), t.Endpoint)
 	if len(rest) > 0 {
 		text.WriteString("\n")
 	}
-	for _, v := range rest {
-		fmt.Fprintf(&text, "  %s\n", v)
+	for _, item := range rest {
+		fmt.Fprintf(&text, "  %s\n", item.value)
 	}
 	if err := notifyAll(ctx, notify, slices.Insert(photos, 0, message{text: text.String()})); err != nil {
 		return err
 	}
-	return saveSet(t.statePath, scan.values)
+	return saveState(t, scan.items)
 }
 
-// applyPartialScan reports only additions: values from unfetched pages would
-// otherwise be reported as removed. The saved state becomes old ∪ new.
-func applyPartialScan(ctx context.Context, t *Target, oldSet map[string]bool, scan scanResult, notify notifyFunc) error {
-	added, _ := diffSets(oldSet, scan.values)
-	photos, rest := photoMessages(t, "Added", added, scan.images)
-	text := fmt.Sprintf("[%s] Partial scan of %s (%v), removals not checked.", t.Name, t.Endpoint, scan.partialErr)
-	if len(rest) > 0 {
-		text += "\n\n" + formatChanges(t, rest, nil)
+// applyPartialScan reports additions and edits only: items from unfetched pages
+// would otherwise be reported as removed. The saved state becomes old ∪ new.
+func applyPartialScan(ctx context.Context, t *Target, oldItems map[string]trackedItem, scan scanResult, notify notifyFunc) error {
+	if path := emptiedField(oldItems, scan.items); path != "" {
+		return fmt.Errorf("partial scan (%w) with field %q empty in every item, state kept", scan.partialErr, path)
 	}
-	t.logf("partial scan, %d added", len(added))
+	changes := diffItems(oldItems, scan.items, t.TrackFields)
+	changes.removed = nil
+	photos, rest := changeMessages(t, &changes)
+	text := fmt.Sprintf("[%s] Partial scan of %s (%v), removals not checked.", t.Name, t.Endpoint, scan.partialErr)
+	if !rest.isEmpty() {
+		text += "\n\n" + formatChanges(t, &rest)
+	}
+	t.logf("partial scan, %d added, %d changed", len(changes.added), len(changes.changed))
 	if err := notifyAll(ctx, notify, slices.Insert(photos, 0, message{text: text})); err != nil {
 		return err
 	}
-	if len(added) == 0 {
-		return nil
-	}
-	merged := maps.Clone(oldSet)
-	maps.Copy(merged, scan.values)
-	return saveSet(t.statePath, merged)
+	merged := maps.Clone(oldItems)
+	maps.Copy(merged, scan.items)
+	return saveIfChanged(t, oldItems, merged)
 }
 
-func applyChanges(ctx context.Context, t *Target, oldSet map[string]bool, scan scanResult, notify notifyFunc) error {
-	added, removed := diffSets(oldSet, scan.values)
-	if len(added) == 0 && len(removed) == 0 {
+func applyChanges(ctx context.Context, t *Target, oldItems map[string]trackedItem, scan scanResult, notify notifyFunc) error {
+	changes := diffItems(oldItems, scan.items, t.TrackFields)
+	if changes.isEmpty() {
 		t.logf("no change")
-		return nil
+		return saveIfChanged(t, oldItems, scan.items)
 	}
-	messages, rest := photoMessages(t, "Added", added, scan.images)
-	if len(rest) > 0 || len(removed) > 0 {
-		messages = append(messages, message{text: formatChanges(t, rest, removed)})
+	messages, rest := changeMessages(t, &changes)
+	if !rest.isEmpty() {
+		messages = append(messages, message{text: formatChanges(t, &rest)})
 	}
 	if err := notifyAll(ctx, notify, messages); err != nil {
 		return err
 	}
-	t.logf("change detected (%d added, %d removed), notification sent", len(added), len(removed))
-	return saveSet(t.statePath, scan.values)
+	t.logf("change detected (%d added, %d changed, %d removed), notification sent",
+		len(changes.added), len(changes.changed), len(changes.removed))
+	return saveState(t, scan.items)
+}
+
+func saveIfChanged(t *Target, oldItems, newItems map[string]trackedItem) error {
+	if isSameState(oldItems, newItems) {
+		return nil
+	}
+	return saveState(t, newItems)
 }
 
 // notifyAll sends messages in order and stops at the first failure. Callers

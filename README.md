@@ -1,6 +1,6 @@
 # State Tracker
 
-A lightweight tool that polls JSON APIs, HTML pages or XML feeds, extracts values at a configurable path, and sends a Telegram notification when the set of values changes (new items appear or existing ones disappear). One run can track several completely different sites.
+A lightweight tool that polls JSON APIs, HTML pages or XML feeds, extracts values at a configurable path, and sends a Telegram notification when the set of values changes (new items appear, existing ones disappear or change). One run can track several completely different sites.
 
 Works anywhere: run it locally with cron, launchd, Task Scheduler, or any other scheduler — or fork this repo and let GitHub Actions handle it for free.
 
@@ -11,7 +11,7 @@ For every target in `targets.json`:
 1. Fetches the `endpoint` (JSON, HTML or XML), page by page if `pagination` is set
 2. Extracts values using `track_path` — a [gjson](https://github.com/tidwall/gjson) path for JSON, a CSS selector for HTML, an XPath for XML
 3. Compares the extracted set against the previously saved state in `state/<name>.json`
-4. Sends a Telegram message listing added/removed values (if any), with photos if `image_path` is set. The first run has nothing to compare with, so it sends every item as the baseline
+4. Sends a Telegram message listing added, removed and, with [`item_key`](#tracking-changes-item_key), changed values (if any), with photos if `image_path` is set. The first run has nothing to compare with, so it sends every item as the baseline
 5. Saves the new set, but only after the message went out (see [Safety guards](#safety-guards))
 
 Targets run one after another. A failing target is reported to Telegram and doesn't stop the others; the run then exits with code 1.
@@ -43,7 +43,8 @@ Targets live in `targets.json` in the repo root (another path can be set with `T
 | `endpoint` | yes | Absolute `http(s)` URL to poll |
 | `track_path` | yes | gjson path (JSON), CSS selector (HTML) or XPath (XML) extracting the values to track. For HTML append `@attr` to extract an attribute instead of text |
 | `format` | no | `html`, `json`, `xml` or `auto` (default). `auto` detects from the `Content-Type` header (see [Formats](#formats)) |
-| `track_fields` | no | HTML/XML only. Selectors evaluated inside each `track_path` match, joined into one record (see [Composite records](#composite-records)) |
+| `track_fields` | no | Selectors, XPaths or gjson paths evaluated inside each `track_path` match, joined into one record (see [Composite records](#composite-records)) |
+| `item_key` | no | List of paths that identify an item, so an edit is reported as `old → new` instead of removed + added. Requires `track_fields` (see [Tracking changes](#tracking-changes-item_key)) |
 | `image_path` | no | Where to find the image of each item, to send new items as photos (see [Photos in messages](#photos-in-messages)) |
 | `enabled` | no | `false` keeps the target in the config but doesn't run it (see [Disabling a target](#disabling-a-target)). Default `true` |
 | `headers` | no | Extra HTTP headers; override the browser defaults. Values may contain `${NAME}` secret placeholders |
@@ -370,11 +371,23 @@ Extracts, for example:
 19/12 | 15:00 | Новорічно-Різдвяний концерт | https://widget.mticket.com.ua/...
 ```
 
-The start time is included because the same date can repeat too (e.g. two performances on one day). The ticket link makes the record unique per event, but note that a changed link is reported as one value removed and one added.
+The start time is included because the same date can repeat too (e.g. two performances on one day). The ticket link makes the record unique per event, but note that a changed link is reported as one value removed and one added. To see edits as `old → new`, set [`item_key`](#tracking-changes-item_key).
+
+### JSON: `track_fields`
+
+Point `track_path` at the array itself (`events`, not `events.#.title`) and list gjson paths relative to each element. Nested objects and arrays work:
+
+| Path | Reads |
+|---|---|
+| `price.usd` | a field of a nested object |
+| `photos.0.url` | a field of the first array element |
+| `tags.#.name` | a field of every array element, space-separated |
+
+See [API events with photos](#photos-in-messages) for a full example.
 
 ### JSON: gjson multipaths
 
-No `track_fields` needed (and not allowed with `"format": "json"`) — a gjson [multipath](https://github.com/tidwall/gjson/blob/master/SYNTAX.md#multipaths) builds a composite value per array element.
+Without `track_fields`, a gjson [multipath](https://github.com/tidwall/gjson/blob/master/SYNTAX.md#multipaths) builds a composite value per array element.
 
 ```json
 {
@@ -391,21 +404,109 @@ No `track_fields` needed (and not allowed with `"format": "json"`) — a gjson [
 | `events.#.{event_date,title}` | `{"event_date":"2026-12-19","title":"New Year Gala"}`, `{"event_date":"2026-12-20","title":"New Year Gala"}` |
 | `events.#.{date:event_date,name:title}` | `{"date":"2026-12-19","name":"New Year Gala"}`, `{"date":"2026-12-20","name":"New Year Gala"}` |
 
-**Note:** switching an existing target to a different record format (composite records, other fields) changes the values, so the first run reports every old value as removed and every new one as added. Delete `state/<name>.json` first to avoid that one noisy message.
+**Note:** switching an existing target to a different record format (composite records, other fields) changes the values, so the first run reports every old value as removed and every new one as added. Delete `state/<name>.json` first to avoid that one noisy message. With `item_key`, changing `track_fields` is silent.
+
+## Tracking changes: `item_key`
+
+Without `item_key` the whole record identifies an item, so any edit looks like one record removed and another added. Set `item_key` to the part that never changes, such as an ID, and edits are reported as `old → new`:
+
+```
+[mini-kyiv] Changed:
+20 100 $ → 20 050 $
+70 тис. км → 71 тис. км
+
+MINI Hatch 2018 | 20 050 $ | 71 тис. км | Київ | https://auto.ria.com/uk/auto_mini_hatch_38613607.html
+```
+
+Every field in `track_fields` is compared. Changed fields come first, then the current record. An empty value is shown as `—`. With `image_path` a changed item arrives as a photo; items without an image are grouped in the text message under `Changed (N):`.
+
+`item_key` is a list of paths relative to each `track_path` match, with the same syntax as `track_fields`. Paths can point at nested elements, and several paths make a composed key:
+
+| Format | One ID | Nested and composed |
+|---|---|---|
+| HTML | `["@data-car-id"]` | `[".seller .id", ".car@data-id"]` |
+| XML | `["guid"]` | `["guid", "seller/@id"]` |
+| JSON | `["id"]` | `["seller.id", "car.vin"]` |
+
+Compose a key when one part isn't unique, e.g. a show ID plus its date. Key parts don't have to be in `track_fields`.
+
+- Every item must have every key part, and two different records on one page must not share a key. Otherwise the target fails with an error and its state is kept, because items would be mixed up.
+- Adding, removing or reordering `track_fields` sends nothing: a new field is saved by the next run and compared from then on.
+- Changing `item_key` itself makes every item look removed and added. Delete the state file first.
+
+The state file is then an object of fields by key (composed keys are joined with ` | `):
+
+```json
+{
+  "38613607": {
+    ".titleM": "20 050 $",
+    ".titleS": "MINI Hatch 2018"
+  }
+}
+```
+
+Targets without `item_key` keep the plain list of values. When you add `item_key` to a target that already has a list, or remove it, the run fails and asks to delete or convert `state/<name>.json`. After deleting it, the next run sends the baseline again.
 
 ## Photos in messages
 
-Set `image_path` to receive each new item as a photo with the record as its caption. Items without an image are listed in the usual text message, and so are removed items.
+Set `image_path` to receive each new or changed item as a photo with the record as its caption. Items without an image are listed in the usual text message, and so are removed items.
 
 | Format | `image_path` | Example |
 |---|---|---|
 | HTML | CSS selector inside each `track_path` match, with `@attr` | `.gallery img@data-src` |
 | XML | XPath relative to each match | `enclosure/@url` |
-| JSON | Name of a key in the `track_path` multipath | `image` with `"track_path": "events.#.{id,title,image}"` |
+| JSON with `track_fields` | gjson path relative to each match | `photos.0.url` |
+| JSON without `track_fields` | Name of a key in the `track_path` multipath | `image` with `"track_path": "events.#.{id,title,image}"` |
 
 The first `http(s)` image of each item is used, and relative image URLs are made absolute. Lazy-loading pages often keep the real URL in `data-src` rather than `src`, so check the raw HTML (View Source), not only DevTools.
 
-**The image is not part of the tracked record** and is never saved in `state/`. Sites often serve the same photo from rotating CDN hosts, which would otherwise report every item as removed and added again. For JSON, the key is removed from the record for the same reason.
+**The image is not part of the tracked record** and is never saved in `state/`. Sites often serve the same photo from rotating CDN hosts, which would otherwise report every item as removed and added again. In a JSON multipath, the key is removed from the record for the same reason.
+
+**Example — API events with photos:**
+
+```json
+{
+  "events": [
+    {
+      "id": 1,
+      "title": "New Year Gala",
+      "price": { "uah": 500 },
+      "image": "/img/gala.jpg",
+      "photos": [{ "url": "/img/gala-large.jpg" }]
+    }
+  ]
+}
+```
+
+With a multipath, the image key is part of `track_path` and `image_path` names it:
+
+```json
+{
+  "name": "events-with-photos",
+  "endpoint": "https://api.example.com/events",
+  "format": "json",
+  "track_path": "events.#.{id,title,image}",
+  "image_path": "image"
+}
+```
+
+The caption is `{"id":1,"title":"New Year Gala"}`. To give a nested image a name, write `events.#.{id,title,"image":photos.0.url}` in the multipath (quotes escaped as `\"` inside JSON).
+
+With `track_fields`, the same API gives a readable caption and edits as `old → new`:
+
+```json
+{
+  "name": "events-with-changes",
+  "endpoint": "https://api.example.com/events",
+  "format": "json",
+  "track_path": "events",
+  "track_fields": ["title", "price.uah"],
+  "item_key": ["id"],
+  "image_path": "photos.0.url"
+}
+```
+
+The caption is `New Year Gala | 500`. Prefer `track_fields` for new targets. A multipath is enough when only new and removed items matter and raw JSON in messages is fine.
 
 **Example — MINI cars in Kyiv on auto.ria.com:**
 
@@ -416,6 +517,7 @@ The first `http(s)` image of each item is used, and relative image URLs are made
   "format": "html",
   "track_path": "a.product-card:has(.grid-wrapper > div:nth-child(4) span:containsOwn(\"Київ\"))",
   "track_fields": [".titleS", ".titleM", ".grid-wrapper > div:nth-child(1)", ".grid-wrapper > div:nth-child(4)", "@href"],
+  "item_key": ["@data-car-id"],
   "image_path": ".product-card-gallery img@data-src",
   "pagination": { "max": 2, "item_path": "a.product-card@href" }
 }
@@ -430,7 +532,7 @@ MINI Hatch 2019 | 17 000 $ | 40 тис. км | Київ | https://auto.ria.com/u
 
 The city filter in `track_path` is needed because the site fills up the results with cars from other cities, even when the search is limited to Kyiv.
 
-When a seller changes the price, title, mileage or city, the record changes, so the car is reported as added (photo with the new values) and removed (text with the old ones). Only the dollar price is tracked: the hryvnia price follows the exchange rate, which would report every car as changed.
+When a seller changes the price, title or mileage, the car arrives as a `Changed` photo with the old and new values (see [Tracking changes](#tracking-changes-item_key)). A car moved to another city no longer matches the filter and is reported as removed. Only the dollar price is tracked: for cars priced in dollars, the hryvnia price follows the exchange rate and would change all the time. The opposite also happens: a car priced in hryvnia gets a slightly different dollar price when the rate moves, and that is reported.
 
 ## Safety guards
 
@@ -438,8 +540,8 @@ The saved state is the only memory of what was already reported, so the tool ref
 
 - **Fetch failure** — the state is kept, the error is sent to Telegram, and the next scheduled run simply tries again. There are no in-run retries; the schedule is the retry.
 - **Telegram failure** — the state is saved only after every message was delivered, including the baseline of the first run. If sending fails, the next run sends all of the changes again, so messages that did go out may repeat.
-- **Suspicious result** — when every saved value disappears at once (or more than `guard.max_removed_ratio` of them), that usually means a broken selector, a changed layout or a block page, not real removals. The state is kept, one warning is sent, and the result is written to `state/<name>.pending.json`. Only when the same result repeats `guard.confirm_runs` runs in a row (default 2) it is accepted and reported as removals. If the page recovers in between, the pending result is dropped.
-- **Partial scan** — when a page after the first one fails, values on the unfetched pages would look removed. The tool reports only the **added** values and saves the union of old and new. On a first run (no state yet) nothing is saved.
+- **Suspicious result** — when every saved value disappears at once (or more than `guard.max_removed_ratio` of them), that usually means a broken selector, a changed layout or a block page, not real removals. With `item_key`, a field that had values and is now empty in every item is suspicious too. The state is kept, one warning is sent, and the result is written to `state/<name>.pending.json`. Only when the same result repeats `guard.confirm_runs` runs in a row (default 2) it is accepted and reported as real changes. If the page recovers in between, the pending result is dropped.
+- **Partial scan** — when a page after the first one fails, values on the unfetched pages would look removed. The tool reports only **added** and **changed** items and saves the union of old and new. If a field is empty in every fetched item, the target fails and the state is kept. On a first run (no state yet) nothing is saved.
 - **Response size** — bodies above 10 MB fail the target instead of being cut, since a truncated page would look like removals.
 
 ## Requests and blocking
@@ -454,7 +556,7 @@ Messages are prefixed with the target name, e.g. `[opera-december-concerts] Stat
 
 The first run of a target sends `First run, baseline of N values` followed by all items. Delete `state/<name>.json` to get this list again.
 
-With `image_path`, each new item is a separate photo message, and Telegram downloads the image from its URL. If Telegram refuses the image (HTTP 400) or the caption is too long, the same text is sent with the image URL instead.
+With `image_path`, each new or changed item is a separate photo message, and Telegram downloads the image from its URL. If Telegram refuses the image (HTTP 400) or the caption is too long, the same text is sent with the image URL instead.
 
 Messages are sent one second apart. When Telegram answers with a rate limit (HTTP 429), the tool waits as long as Telegram asks, up to 2 minutes, and retries up to 4 times.
 
@@ -483,10 +585,11 @@ go build -o poller .
 | `config.go` | Load `targets.json`, resolve and mask secrets |
 | `fetch.go` | HTTP requests, browser headers, format detection |
 | `paginate.go` | Single-page and paginated scans |
-| `extract.go` | HTML / JSON / XML value extraction |
+| `extract.go`, `extract_formats.go` | Building records and keys; reading values from HTML, JSON and XML |
+| `changes.go` | Diff of added, removed and changed items, and its messages |
 | `tracker.go`, `guard.go` | Per-target flow and safety guards |
 | `state.go` | Atomic state file read/write |
-| `notify.go` | Diff, message formatting and splitting, Telegram |
+| `notify.go` | Message splitting, Telegram |
 
 ### Run tests
 
@@ -494,7 +597,7 @@ go build -o poller .
 go test ./...
 ```
 
-Unit tests cover config parsing and validation (including the committed `targets.json`), extraction (HTML selectors, `track_fields`, gjson paths, XPath), format detection, the state file, the safety guards, Telegram messages, and pagination against a local `httptest` server — no network needed.
+Unit tests cover config parsing and validation (including the committed `targets.json`), extraction (HTML selectors, `track_fields`, gjson paths, XPath), format detection, item keys and change messages, the state file, the safety guards, Telegram messages, and pagination against a local `httptest` server — no network needed.
 
 `cmd/approve` and `cmd/notifications` are separate helper scripts, run with `go run ./cmd/approve` / `go run ./cmd/notifications`.
 

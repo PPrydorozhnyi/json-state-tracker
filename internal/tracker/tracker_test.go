@@ -26,11 +26,11 @@ func jsonTarget(t *testing.T) (target *Target, setItems func(items string)) {
 
 func savedValues(t *testing.T, target *Target) []string {
 	t.Helper()
-	set, err := loadSet(target.statePath)
+	items, err := loadState(target)
 	if err != nil {
 		t.Fatalf("load state: %v", err)
 	}
-	return slices.Sorted(maps.Keys(set))
+	return slices.Sorted(maps.Keys(items))
 }
 
 func TestTrackTargetBaselineThenChanges(t *testing.T) {
@@ -162,27 +162,27 @@ func TestTrackTargetRecoveryResetsPending(t *testing.T) {
 	}
 }
 
-func TestGuardIsSuspicious(t *testing.T) {
-	old := toSet([]string{"a", "b", "c", "d"})
+func TestGuardSuspicion(t *testing.T) {
+	old := itemsOf("a", "b", "c", "d")
 	tests := []struct {
-		newSet map[string]bool
-		name   string
-		guard  Guard
-		want   bool
+		newItems map[string]trackedItem
+		name     string
+		guard    Guard
+		want     bool
 	}{
-		{name: "everything gone", newSet: map[string]bool{}, want: true},
-		{name: "ratio disabled", newSet: toSet([]string{"x"}), want: false},
-		{name: "ratio exceeded", guard: Guard{MaxRemovedRatio: 0.5}, newSet: toSet([]string{"a"}), want: true},
-		{name: "ratio not exceeded", guard: Guard{MaxRemovedRatio: 0.5}, newSet: toSet([]string{"a", "b"}), want: false},
+		{name: "everything gone", newItems: itemsOf(), want: true},
+		{name: "ratio disabled", newItems: itemsOf("x"), want: false},
+		{name: "ratio exceeded", guard: Guard{MaxRemovedRatio: 0.5}, newItems: itemsOf("a"), want: true},
+		{name: "ratio not exceeded", guard: Guard{MaxRemovedRatio: 0.5}, newItems: itemsOf("a", "b"), want: false},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := tt.guard.isSuspicious(old, tt.newSet); got != tt.want {
+			if got := tt.guard.suspicion(old, tt.newItems) != ""; got != tt.want {
 				t.Errorf("got %v, want %v", got, tt.want)
 			}
 		})
 	}
-	if (Guard{}).isSuspicious(map[string]bool{}, map[string]bool{}) {
+	if (Guard{}).suspicion(itemsOf(), itemsOf()) != "" {
 		t.Error("empty old state is never suspicious")
 	}
 }
@@ -202,7 +202,7 @@ func TestTrackTargetPartialScanReportsAdditionsAndSavesUnion(t *testing.T) {
 		}
 	})
 	target := paginatedTarget(t, srv.URL, titlePath, 5)
-	if err := saveSet(target.statePath, toSet([]string{"A", "B"})); err != nil {
+	if err := saveState(target, itemsOf("A", "B")); err != nil {
 		t.Fatal(err)
 	}
 	notifier := &recordingNotifier{}

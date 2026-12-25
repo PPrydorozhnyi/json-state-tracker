@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"reflect"
 	"slices"
 	"strings"
 	"sync/atomic"
@@ -70,17 +71,20 @@ func TestExtractItemsImages(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.doc.base = mustURL(t, "https://site.example/list?page=1")
-			got, err := tt.doc.extractItems(tt.path, tt.fields, tt.imagePath)
+			got, err := tt.doc.extractItems(&itemQuery{path: tt.path, fields: tt.fields, imagePath: tt.imagePath})
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(got, tt.want) {
+			for i := range tt.want {
+				tt.want[i].key = tt.want[i].value // no item_key
+			}
+			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("got  %+v\nwant %+v", got, tt.want)
 			}
 		})
 	}
 
-	if _, err := (&document{xml: xml}).extractItems("//item", nil, "enclosure["); err == nil {
+	if _, err := (&document{xml: xml}).extractItems(&itemQuery{path: "//item", imagePath: "enclosure["}); err == nil {
 		t.Error("invalid image XPath: expected error")
 	}
 }

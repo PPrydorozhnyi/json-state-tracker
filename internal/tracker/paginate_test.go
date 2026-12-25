@@ -175,7 +175,7 @@ func TestFetchAllPages(t *testing.T) {
 			if isPartial := got.partialErr != nil; isPartial != tt.wantPartial {
 				t.Errorf("partial = %v (%v), want %v", isPartial, got.partialErr, tt.wantPartial)
 			}
-			if gotValues := slices.Sorted(maps.Keys(got.values)); !slices.Equal(gotValues, tt.want) {
+			if gotValues := slices.Sorted(maps.Keys(got.items)); !slices.Equal(gotValues, tt.want) {
 				t.Errorf("values = %q, want %q", gotValues, tt.want)
 			}
 			if n := requests.Load(); n != tt.wantRequests {
@@ -208,7 +208,7 @@ func TestFetchAllPagesWithFields(t *testing.T) {
 		"12/12 | 12:00 | " + gala,
 		"19/12 | 15:00 | " + gala,
 	}
-	if gotValues := slices.Sorted(maps.Keys(got.values)); !slices.Equal(gotValues, want) {
+	if gotValues := slices.Sorted(maps.Keys(got.items)); !slices.Equal(gotValues, want) {
 		t.Errorf("values = %q, want %q", gotValues, want)
 	}
 }
@@ -245,8 +245,8 @@ func TestScanTargetSinglePage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(got.values) != 4 || !got.values["Новорічно-Різдвяний концерт"] {
-		t.Errorf("got %v, want 4 unique titles", got.values)
+	if _, isFound := got.items["Новорічно-Різдвяний концерт"]; len(got.items) != 4 || !isFound {
+		t.Errorf("got %v, want 4 unique titles", got.items)
 	}
 }
 

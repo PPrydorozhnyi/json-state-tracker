@@ -110,17 +110,45 @@ func disableMessageDelay(t *testing.T) {
 	t.Cleanup(func() { messageDelay = saved })
 }
 
+func extractValues(doc *document, path string, fields []string) ([]string, error) {
+	items, err := doc.extractItems(&itemQuery{path: path, fields: fields})
+	if err != nil {
+		return nil, err
+	}
+	values := make([]string, 0, len(items))
+	for _, item := range items {
+		values = append(values, item.value)
+	}
+	return values, nil
+}
+
+func itemsOf(values ...string) map[string]trackedItem {
+	items := make(map[string]trackedItem, len(values))
+	for _, v := range values {
+		items[v] = trackedItem{key: v, value: v}
+	}
+	return items
+}
+
+func valuesOf(items []trackedItem) []string {
+	values := make([]string, 0, len(items))
+	for _, item := range items {
+		values = append(values, item.value)
+	}
+	return values
+}
+
 func extractHTML(doc *goquery.Document, path string, fields []string) []string {
-	values, _ := (&document{html: doc}).extract(path, fields) // only XPath can fail
+	values, _ := extractValues(&document{html: doc}, path, fields) // only XPath can fail
 	return values
 }
 
 func extractXML(doc *xmlquery.Node, path string, fields []string) ([]string, error) {
-	return (&document{xml: doc}).extract(path, fields)
+	return extractValues(&document{xml: doc}, path, fields)
 }
 
 func extractJSON(data []byte, path string) []string {
-	values, _ := (&document{json: data}).extract(path, nil) // only XPath can fail
+	values, _ := (&document{json: data}).extract(path) // only XPath can fail
 	return values
 }
 

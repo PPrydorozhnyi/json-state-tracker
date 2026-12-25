@@ -21,34 +21,52 @@ func TestTruncateRunes(t *testing.T) {
 	}
 }
 
-func TestDiffSets(t *testing.T) {
-	oldSet := toSet([]string{"a", "b", "c"})
-	newSet := toSet([]string{"b", "d", "c", "e"})
+func TestDiffItems(t *testing.T) {
+	oldItems, newItems := itemsOf("a", "b", "c"), itemsOf("b", "d", "c", "e")
 
-	added, removed := diffSets(oldSet, newSet)
-	if want := []string{"d", "e"}; !slices.Equal(added, want) {
-		t.Errorf("added = %q, want %q", added, want)
+	c := diffItems(oldItems, newItems, nil)
+	if want := []string{"d", "e"}; !slices.Equal(valuesOf(c.added), want) {
+		t.Errorf("added = %v, want %q", c.added, want)
 	}
-	if want := []string{"a"}; !slices.Equal(removed, want) {
-		t.Errorf("removed = %q, want %q", removed, want)
+	if want := []string{"a"}; !slices.Equal(valuesOf(c.removed), want) {
+		t.Errorf("removed = %v, want %q", c.removed, want)
 	}
-
-	added, removed = diffSets(oldSet, oldSet)
-	if len(added) != 0 || len(removed) != 0 {
-		t.Errorf("no change: got added %q, removed %q", added, removed)
+	if c = diffItems(oldItems, oldItems, nil); !c.isEmpty() {
+		t.Errorf("no change: got %+v", c)
 	}
 }
 
 func TestFormatChanges(t *testing.T) {
 	target := &Target{Name: "opera", Endpoint: "https://example.com"}
-	msg := formatChanges(target, []string{"new"}, []string{"gone"})
-	for _, want := range []string{"[opera]", "https://example.com", "Added (1):", "  new", "Removed (1):", "  gone"} {
-		if !strings.Contains(msg, want) {
-			t.Errorf("message missing %q:\n%s", want, msg)
-		}
+	got := formatChanges(target, &changeSet{
+		added:   []trackedItem{{value: "new"}},
+		removed: []trackedItem{{value: "gone"}},
+		changed: []changedItem{
+			{value: "x | 2", edits: []string{"1 → 2"}},
+			{value: "y | 4 | k", edits: []string{"3 → 4", "— → k"}},
+		},
+	})
+	want := `[opera] State changed: https://example.com
+
+Added (1):
+  new
+
+Changed (2):
+  1 → 2
+  x | 2
+
+  3 → 4
+  — → k
+  y | 4 | k
+
+Removed (1):
+  gone
+`
+	if got != want {
+		t.Errorf("got:\n%s\nwant:\n%s", got, want)
 	}
-	if onlyAdded := formatChanges(target, []string{"x"}, nil); strings.Contains(onlyAdded, "Removed") {
-		t.Errorf("unexpected Removed section:\n%s", onlyAdded)
+	if onlyAdded := formatChanges(target, &changeSet{added: []trackedItem{{value: "x"}}}); strings.Contains(onlyAdded, "Removed") || strings.Contains(onlyAdded, "Changed") {
+		t.Errorf("unexpected sections:\n%s", onlyAdded)
 	}
 }
 
@@ -79,7 +97,7 @@ func TestSplitMessageKeepsAllChanges(t *testing.T) {
 	for i := range 500 {
 		added = append(added, fmt.Sprintf("Новорічно-Різдвяний концерт %d", i))
 	}
-	msg := formatChanges(&Target{Name: "x", Endpoint: "e"}, added, nil)
+	msg := formatChanges(&Target{Name: "x", Endpoint: "e"}, &changeSet{added: sortedItems(itemsOf(added...))})
 
 	chunks := splitMessage(msg, maxMessageRunes)
 	if len(chunks) < 2 {

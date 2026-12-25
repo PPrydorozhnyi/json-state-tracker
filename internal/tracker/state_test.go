@@ -5,15 +5,16 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 )
 
-func TestSaveLoadSetRoundTrip(t *testing.T) {
+func TestSaveLoadStateRoundTrip(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	set := toSet([]string{"Кармен", "Баядерка", "Дон Кіхот"})
+	set := itemsOf("Кармен", "Баядерка", "Дон Кіхот")
 
-	if err := saveSet(path, set); err != nil {
-		t.Fatalf("saveSet: %v", err)
+	if err := saveState(&Target{statePath: path}, set); err != nil {
+		t.Fatalf("saveState: %v", err)
 	}
 
 	data, err := os.ReadFile(path)
@@ -25,46 +26,46 @@ func TestSaveLoadSetRoundTrip(t *testing.T) {
 		t.Errorf("file content = %s, want sorted %s", data, want)
 	}
 
-	loaded, err := loadSet(path)
+	loaded, err := loadState(&Target{statePath: path})
 	if err != nil {
-		t.Fatalf("loadSet: %v", err)
+		t.Fatalf("loadState: %v", err)
 	}
-	if added, removed := diffSets(set, loaded); len(added)+len(removed) != 0 {
-		t.Errorf("round trip changed set: added %q, removed %q", added, removed)
+	if !reflect.DeepEqual(loaded, set) {
+		t.Errorf("round trip changed set: got %v, want %v", loaded, set)
 	}
 }
 
-func TestLoadSetReadsEscapedState(t *testing.T) {
+func TestLoadStateReadsEscapedState(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	// Older versions escaped &, < and > when saving.
 	if err := os.WriteFile(path, []byte(`["https://e.com/?a=1\u0026b=2"]`), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	set, err := loadSet(path)
+	set, err := loadState(&Target{statePath: path})
 	if err != nil {
 		t.Fatal(err)
 	}
 	const link = "https://e.com/?a=1&b=2"
-	if len(set) != 1 || !set[link] {
+	if len(set) != 1 || set[link].value != link {
 		t.Errorf("set = %v, want %q", set, link)
 	}
 }
 
-func TestSaveSetAcceptsInvalidUTF8(t *testing.T) {
+func TestSaveStateAcceptsInvalidUTF8(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	if err := saveSet(path, toSet([]string{"a\xffb"})); err != nil {
-		t.Fatalf("saveSet: %v", err)
+	if err := saveState(&Target{statePath: path}, itemsOf("a\xffb")); err != nil {
+		t.Fatalf("saveState: %v", err)
 	}
-	set, err := loadSet(path)
-	if err != nil || !set["a\uFFFDb"] {
+	set, err := loadState(&Target{statePath: path})
+	if err != nil || set["a\uFFFDb"].value == "" {
 		t.Errorf("set = %v, err = %v", set, err)
 	}
 }
 
-func TestSaveSetEmptyWritesArray(t *testing.T) {
+func TestSaveStateEmptyWritesArray(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
-	if err := saveSet(path, map[string]bool{}); err != nil {
-		t.Fatalf("saveSet: %v", err)
+	if err := saveState(&Target{statePath: path}, nil); err != nil {
+		t.Fatalf("saveState: %v", err)
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -75,13 +76,13 @@ func TestSaveSetEmptyWritesArray(t *testing.T) {
 	}
 }
 
-func TestSaveSetCreatesDirAndLeavesNoTempFiles(t *testing.T) {
+func TestSaveStateCreatesDirAndLeavesNoTempFiles(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "state")
 	path := filepath.Join(dir, "opera.json")
 
 	for _, values := range [][]string{{"a"}, {"a", "b"}} {
-		if err := saveSet(path, toSet(values)); err != nil {
-			t.Fatalf("saveSet: %v", err)
+		if err := saveState(&Target{statePath: path}, itemsOf(values...)); err != nil {
+			t.Fatalf("saveState: %v", err)
 		}
 	}
 	entries, err := os.ReadDir(dir)
@@ -100,10 +101,10 @@ func TestSaveSetCreatesDirAndLeavesNoTempFiles(t *testing.T) {
 	}
 }
 
-func TestLoadSetErrors(t *testing.T) {
+func TestLoadStateErrors(t *testing.T) {
 	dir := t.TempDir()
 
-	_, err := loadSet(filepath.Join(dir, "missing.json"))
+	_, err := loadState(&Target{statePath: filepath.Join(dir, "missing.json")})
 	if !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("missing file: err = %v, want fs.ErrNotExist", err)
 	}
@@ -112,7 +113,7 @@ func TestLoadSetErrors(t *testing.T) {
 	if err = os.WriteFile(corrupt, []byte("not json"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	_, err = loadSet(corrupt)
+	_, err = loadState(&Target{statePath: corrupt})
 	if err == nil || errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("corrupt file: err = %v, want parse error", err)
 	}

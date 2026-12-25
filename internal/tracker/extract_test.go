@@ -100,7 +100,7 @@ func TestExtractHTMLWithFields(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	if len(toSet(got)) != 3 {
+	if len(itemsOf(got...)) != 3 {
 		t.Error("repeated title on two dates must stay two distinct records")
 	}
 }
@@ -111,7 +111,6 @@ func TestComposeRecord(t *testing.T) {
   <span class="tag">gala</span><span class="tag">new year</span>
   <a class="title" href="/gala">Gala</a>
 </div>`)
-	card := doc.Find(".card")
 
 	tests := []struct {
 		name   string
@@ -126,7 +125,7 @@ func TestComposeRecord(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := composeRecord(card, tt.fields, nil); got != tt.want {
+			if got := strings.Join(extractHTML(doc, ".card", tt.fields), "\n"); got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})

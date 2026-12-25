@@ -173,57 +173,6 @@ func (tg *telegram) post(ctx context.Context, method string, form url.Values) er
 	return nil
 }
 
-func diffSets(oldSet, newSet map[string]bool) (added, removed []string) {
-	for v := range newSet {
-		if !oldSet[v] {
-			added = append(added, v)
-		}
-	}
-	for v := range oldSet {
-		if !newSet[v] {
-			removed = append(removed, v)
-		}
-	}
-	slices.Sort(added)
-	slices.Sort(removed)
-	return added, removed
-}
-
-func formatChanges(t *Target, added, removed []string) string {
-	var buf strings.Builder
-	fmt.Fprintf(&buf, "[%s] State changed: %s\n", t.Name, t.Endpoint)
-
-	if len(added) > 0 {
-		fmt.Fprintf(&buf, "\nAdded (%d):\n", len(added))
-		for _, v := range added {
-			fmt.Fprintf(&buf, "  %s\n", v)
-		}
-	}
-	if len(removed) > 0 {
-		fmt.Fprintf(&buf, "\nRemoved (%d):\n", len(removed))
-		for _, v := range removed {
-			fmt.Fprintf(&buf, "  %s\n", v)
-		}
-	}
-	return buf.String()
-}
-
-// photoMessages builds one photo message per value that has an image, and
-// returns the values without one for the caller's text message.
-func photoMessages(t *Target, heading string, values []string, images map[string]string) (photos []message, rest []string) {
-	for _, v := range values {
-		if images[v] == "" {
-			rest = append(rest, v)
-			continue
-		}
-		photos = append(photos, message{
-			text:     fmt.Sprintf("[%s] %s:\n%s", t.Name, heading, v),
-			photoURL: images[v],
-		})
-	}
-	return photos, rest
-}
-
 // splitMessage cuts msg on line boundaries into chunks of at most limit runes.
 // A single line longer than limit is cut on rune boundaries, never inside a
 // multi-byte character, because Telegram rejects invalid UTF-8.

@@ -12,28 +12,44 @@ import (
 // pageDelay is a var only so tests can disable it.
 var pageDelay = 500 * time.Millisecond
 
-// scanResult is the merged set of values from one target.
+// scanResult is the merged set of items from one target.
 type scanResult struct {
-	values map[string]bool
-	// images maps a record, exactly as in values, to its photo URL. It is
-	// never saved: CDN hosts rotate, which would look like changed records.
-	images map[string]string
-	// partialErr is set when a page after the first one failed, so values
+	items map[string]trackedItem // by trackedItem.key
+	// partialErr is set when a page after the first one failed, so items
 	// are missing whatever the remaining pages hold.
 	partialErr error
 }
 
 func newScanResult() scanResult {
-	return scanResult{values: map[string]bool{}, images: map[string]string{}}
+	return scanResult{items: map[string]trackedItem{}}
 }
 
-func (r *scanResult) add(items []trackedItem) {
+// addPage merges the items of one page. Different records sharing a key are an
+// error, since one would silently hide the other. Between pages they are not:
+// an item may be edited or move to the next page during the scan.
+func (r *scanResult) addPage(items []trackedItem) error {
+	page := make(map[string]string, len(items))
 	for _, item := range items {
-		r.values[item.value] = true
-		if item.imageURL != "" {
-			r.images[item.value] = item.imageURL
+		if other, ok := page[item.key]; ok && other != item.value {
+			return fmt.Errorf("item_key %q is shared by %q and %q, add another part to item_key", item.key, other, item.value)
 		}
+		page[item.key] = item.value
+		if item.imageURL == "" {
+			item.imageURL = r.items[item.key].imageURL
+		}
+		r.items[item.key] = item
 	}
+	return nil
+}
+
+// addDocument extracts and merges the items of one fetched page.
+func (r *scanResult) addDocument(doc *document, t *Target) (matches int, err error) {
+	q := t.query()
+	items, err := doc.extractItems(&q)
+	if err != nil {
+		return 0, err
+	}
+	return len(items), r.addPage(items)
 }
 
 func scanTarget(ctx context.Context, t *Target) (scanResult, error) {
@@ -44,12 +60,10 @@ func scanTarget(ctx context.Context, t *Target) (scanResult, error) {
 	if err != nil {
 		return scanResult{}, err
 	}
-	items, err := doc.extractItems(t.TrackPath, t.TrackFields, t.ImagePath)
-	if err != nil {
+	result := newScanResult()
+	if _, err := result.addDocument(doc, t); err != nil {
 		return scanResult{}, err
 	}
-	result := newScanResult()
-	result.add(items)
 	return result, nil
 }
 
@@ -84,7 +98,7 @@ func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 			return merged, nil
 		}
 
-		items, err := doc.extract(p.ItemPath, nil)
+		items, err := doc.extract(p.ItemPath)
 		if err != nil {
 			return scanResult{}, err
 		}
@@ -105,12 +119,11 @@ func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 		}
 		prevItems = items
 
-		matches, err := doc.extractItems(t.TrackPath, t.TrackFields, t.ImagePath)
+		matches, err := merged.addDocument(doc, t)
 		if err != nil {
 			return scanResult{}, err
 		}
-		t.logf("page %d: %d items, %d matches", page, len(items), len(matches))
-		merged.add(matches)
+		t.logf("page %d: %d items, %d matches", page, len(items), matches)
 
 		if page == p.Max-1 {
 			t.logf("page %d: pagination.max=%d reached, stopping pagination", page, p.Max)

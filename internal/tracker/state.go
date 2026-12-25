@@ -1,6 +1,8 @@
 package tracker
 
 import (
+	"bytes"
+	"cmp"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -12,27 +14,66 @@ import (
 	"slices"
 )
 
-func loadSet(path string) (map[string]bool, error) {
-	data, err := os.ReadFile(filepath.Clean(path))
+// loadState reads the items saved by saveState. A missing file gives
+// fs.ErrNotExist.
+func loadState(t *Target) (map[string]trackedItem, error) {
+	data, err := os.ReadFile(filepath.Clean(t.statePath))
 	if err != nil {
 		return nil, err
 	}
-	var values []string
-	if err := json.Unmarshal(data, &values); err != nil {
-		return nil, fmt.Errorf("parse state file: %w", err)
+	if len(t.ItemKey) == 0 {
+		return parseRecords(data)
 	}
-	return toSet(values), nil
+	return parseKeyedItems(data, t.TrackFields)
 }
 
-func saveSet(path string, set map[string]bool) error {
-	values := slices.Sorted(maps.Keys(set))
-	// Invalid UTF-8 from a badly encoded page is replaced rather than rejected:
-	// failing here, after the notification, would resend it on every run.
-	data, err := json.Marshal(values, jsontext.WithIndent("  "), jsontext.AllowInvalidUTF8(true))
+func parseRecords(data []byte) (map[string]trackedItem, error) {
+	var values []string
+	if err := json.Unmarshal(data, &values); err != nil {
+		return nil, fmt.Errorf("parse state file (an object means it was saved with item_key): %w", err)
+	}
+	items := make(map[string]trackedItem, len(values))
+	for _, v := range values {
+		items[v] = trackedItem{key: v, value: v}
+	}
+	return items, nil
+}
+
+func parseKeyedItems(data []byte, trackFields []string) (map[string]trackedItem, error) {
+	if bytes.HasPrefix(bytes.TrimSpace(data), []byte("[")) {
+		return nil, errors.New("state file is a list saved without item_key, delete it to start from a new baseline or convert it")
+	}
+	var saved map[string]map[string]string
+	if err := json.Unmarshal(data, &saved); err != nil {
+		return nil, fmt.Errorf("parse state file: %w", err)
+	}
+	items := make(map[string]trackedItem, len(saved))
+	for key, fields := range saved {
+		// The key is shown when no saved field is configured any more.
+		items[key] = trackedItem{key: key, fields: fields, value: cmp.Or(joinRecord(trackFields, fields), key)}
+	}
+	return items, nil
+}
+
+// saveState writes a sorted list of records, or with item_key an object of
+// fields by key. Fields are saved by path, so that editing track_fields doesn't
+// turn every item into a changed one.
+func saveState(t *Target, items map[string]trackedItem) error {
+	var state any = slices.Sorted(maps.Keys(items))
+	if len(t.ItemKey) > 0 {
+		fieldsByKey := make(map[string]map[string]string, len(items))
+		for key, item := range items {
+			fieldsByKey[key] = item.fields
+		}
+		state = fieldsByKey
+	}
+	// Invalid UTF-8 is replaced rather than rejected: failing here, after the
+	// notification, would resend it on every run.
+	data, err := json.Marshal(state, jsontext.WithIndent("  "), jsontext.AllowInvalidUTF8(true), json.Deterministic(true))
 	if err != nil {
 		return err
 	}
-	return writeFileAtomic(path, data)
+	return writeFileAtomic(t.statePath, data)
 }
 
 // writeFileAtomic writes through a temp file and rename: a crash mid-write

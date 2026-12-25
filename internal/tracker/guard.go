@@ -16,12 +16,8 @@ import (
 
 // pendingScan is a suspicious scan waiting for confirmation by later runs.
 type pendingScan struct {
-	Values []string `json:"values"`
+	Values []string `json:"values"` // item keys
 	Runs   int      `json:"runs"`
-}
-
-func (p *pendingScan) matches(set map[string]bool) bool {
-	return slices.Equal(p.Values, slices.Sorted(maps.Keys(set)))
 }
 
 // pendingPath is the state path with a ".pending" infix, e.g.
@@ -30,29 +26,56 @@ func pendingPath(statePath string) string {
 	return strings.TrimSuffix(statePath, ".json") + ".pending.json"
 }
 
-// isSuspicious reports a scan that more likely means a broken selector or a
-// blocked page than real removals: everything gone, or more than
-// MaxRemovedRatio of the saved values gone.
-func (g Guard) isSuspicious(oldSet, newSet map[string]bool) bool {
-	if len(oldSet) == 0 {
-		return false
+// suspicion explains why a scan more likely means a broken selector or a
+// blocked page than real changes, or returns "" for a normal scan. Suspicious
+// is: everything gone, more than MaxRemovedRatio of the saved items gone, or a
+// field that lost its value in every item.
+func (g Guard) suspicion(oldItems, newItems map[string]trackedItem) string {
+	if len(oldItems) == 0 {
+		return ""
 	}
-	if len(newSet) == 0 {
-		return true
+	removed := 0
+	for key := range oldItems {
+		if _, isPresent := newItems[key]; !isPresent {
+			removed++
+		}
 	}
-	if g.MaxRemovedRatio == 0 {
-		return false
+	isRatioExceeded := g.MaxRemovedRatio > 0 && float64(removed)/float64(len(oldItems)) > g.MaxRemovedRatio
+	if len(newItems) == 0 || isRatioExceeded {
+		return fmt.Sprintf("%d of %d values gone", removed, len(oldItems))
 	}
-	_, removed := diffSets(oldSet, newSet)
-	return float64(len(removed))/float64(len(oldSet)) > g.MaxRemovedRatio
+	if path := emptiedField(oldItems, newItems); path != "" {
+		return fmt.Sprintf("field %q is empty in every item", path)
+	}
+	return ""
 }
 
-// confirmScan decides whether newSet may replace oldSet. A suspicious scan is
-// held in the pending file and accepted only once the same result repeats
+// emptiedField returns a field that some saved item has a value for, but no new
+// item does. Fields no longer in track_fields don't count.
+func emptiedField(oldItems, newItems map[string]trackedItem) string {
+	isFilled := map[string]bool{} // by path, for fields the new scan has read
+	for _, item := range newItems {
+		for path, val := range item.fields {
+			isFilled[path] = isFilled[path] || val != ""
+		}
+	}
+	for _, item := range oldItems {
+		for _, path := range slices.Sorted(maps.Keys(item.fields)) {
+			if filled, isRead := isFilled[path]; isRead && !filled && item.fields[path] != "" {
+				return path
+			}
+		}
+	}
+	return ""
+}
+
+// confirmScan decides whether newItems may replace oldItems. A suspicious scan
+// is held in the pending file and accepted only once the same items repeat
 // Guard.ConfirmRuns runs in a row: legit emptying (sold out, month over) must
 // not alert forever, while a one-off broken page must not wipe the state.
-func confirmScan(ctx context.Context, t *Target, oldSet, newSet map[string]bool, notify notifyFunc) (isAccepted bool, err error) {
-	if !t.Guard.isSuspicious(oldSet, newSet) {
+func confirmScan(ctx context.Context, t *Target, oldItems, newItems map[string]trackedItem, notify notifyFunc) (isAccepted bool, err error) {
+	reason := t.Guard.suspicion(oldItems, newItems)
+	if reason == "" {
 		return true, nil
 	}
 	path := pendingPath(t.statePath)
@@ -60,8 +83,9 @@ func confirmScan(ctx context.Context, t *Target, oldSet, newSet map[string]bool,
 	if err != nil {
 		return false, err
 	}
+	keys := slices.Sorted(maps.Keys(newItems))
 	runs := 1
-	if pending.matches(newSet) {
+	if slices.Equal(pending.Values, keys) {
 		runs = pending.Runs + 1
 	}
 	if runs >= t.Guard.ConfirmRuns {
@@ -69,16 +93,14 @@ func confirmScan(ctx context.Context, t *Target, oldSet, newSet map[string]bool,
 		return true, nil
 	}
 
-	values := slices.Sorted(maps.Keys(newSet))
-	if err := savePending(path, pendingScan{Values: values, Runs: runs}); err != nil {
+	if err := savePending(path, pendingScan{Values: keys, Runs: runs}); err != nil {
 		return false, err
 	}
-	_, removed := diffSets(oldSet, newSet)
-	t.logf("suspicious scan: %d of %d values gone, state kept (run %d of %d)", len(removed), len(oldSet), runs, t.Guard.ConfirmRuns)
+	t.logf("suspicious scan: %s, state kept (run %d of %d)", reason, runs, t.Guard.ConfirmRuns)
 	if runs == 1 {
-		msg := fmt.Sprintf("[%s] Suspicious scan of %s: %d of %d values gone (selector broken or page blocked?). "+
+		msg := fmt.Sprintf("[%s] Suspicious scan of %s: %s (selector broken or page blocked?). "+
 			"State kept; the result is accepted if it repeats %d more run(s).",
-			t.Name, t.Endpoint, len(removed), len(oldSet), t.Guard.ConfirmRuns-runs)
+			t.Name, t.Endpoint, reason, t.Guard.ConfirmRuns-runs)
 		// The warning is informational; state is already protected if it fails.
 		if err := notify(ctx, message{text: msg}); err != nil {
 			t.logf("telegram notify failed: %v", err)
@@ -103,7 +125,7 @@ func loadPending(path string) (pendingScan, error) {
 }
 
 func savePending(path string, pending pendingScan) error {
-	data, err := json.Marshal(pending, jsontext.WithIndent("  "))
+	data, err := json.Marshal(pending, jsontext.WithIndent("  "), jsontext.AllowInvalidUTF8(true))
 	if err != nil {
 		return err
 	}
