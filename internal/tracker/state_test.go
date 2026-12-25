@@ -34,6 +34,33 @@ func TestSaveLoadSetRoundTrip(t *testing.T) {
 	}
 }
 
+func TestLoadSetReadsEscapedState(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	// Older versions escaped &, < and > when saving.
+	if err := os.WriteFile(path, []byte(`["https://e.com/?a=1\u0026b=2"]`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	set, err := loadSet(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const link = "https://e.com/?a=1&b=2"
+	if len(set) != 1 || !set[link] {
+		t.Errorf("set = %v, want %q", set, link)
+	}
+}
+
+func TestSaveSetAcceptsInvalidUTF8(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := saveSet(path, toSet([]string{"a\xffb"})); err != nil {
+		t.Fatalf("saveSet: %v", err)
+	}
+	set, err := loadSet(path)
+	if err != nil || !set["a\uFFFDb"] {
+		t.Errorf("set = %v, err = %v", set, err)
+	}
+}
+
 func TestSaveSetEmptyWritesArray(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.json")
 	if err := saveSet(path, map[string]bool{}); err != nil {

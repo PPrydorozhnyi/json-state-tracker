@@ -122,11 +122,12 @@ func telegramServer(t *testing.T, status int) (srv *httptest.Server, texts, prev
 }
 
 func TestTelegramSendSplitsAndDisablesPreview(t *testing.T) {
+	disableMessageDelay(t)
 	srv, texts, previews := telegramServer(t, http.StatusOK)
 	tg := telegram{token: "123:abc", chatID: "1", apiBase: srv.URL}
 
 	msg := strings.Repeat("line\n", 1700) // 8500 runes -> 3 chunks
-	if err := tg.send(t.Context(), msg); err != nil {
+	if err := tg.send(t.Context(), message{text: msg}); err != nil {
 		t.Fatalf("unexpected error %v", err)
 	}
 	got := texts()
@@ -144,7 +145,7 @@ func TestTelegramSendReportsHTTPError(t *testing.T) {
 	srv, _, _ := telegramServer(t, http.StatusBadRequest)
 	tg := telegram{token: "123:abc", chatID: "1", apiBase: srv.URL}
 
-	err := tg.send(t.Context(), "hi")
+	err := tg.send(t.Context(), message{text: "hi"})
 	if err == nil || !strings.Contains(err.Error(), "telegram HTTP 400") || !strings.Contains(err.Error(), "chat not found") {
 		t.Errorf("err = %v", err)
 	}
@@ -156,7 +157,7 @@ func TestTelegramErrorDoesNotLeakToken(t *testing.T) {
 	const token = "123456:SECRET-TOKEN"
 	tg := telegram{token: token, chatID: "1", apiBase: srv.URL}
 
-	err := tg.send(t.Context(), "hi")
+	err := tg.send(t.Context(), message{text: "hi"})
 	if err == nil {
 		t.Fatal("expected error")
 	}

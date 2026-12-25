@@ -31,6 +31,10 @@ func runTargets(ctx context.Context, targets []Target, notify notifyFunc, report
 	var errs []error
 	for i := range targets {
 		t := &targets[i]
+		if !t.isEnabled() {
+			t.logf("disabled, skipping")
+			continue
+		}
 		if ctx.Err() != nil {
 			errs = append(errs, fmt.Errorf("%s: skipped: %w", t.Name, ctx.Err()))
 			continue

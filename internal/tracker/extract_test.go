@@ -126,7 +126,7 @@ func TestComposeRecord(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := composeRecord(card, tt.fields); got != tt.want {
+			if got := composeRecord(card, tt.fields, nil); got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})

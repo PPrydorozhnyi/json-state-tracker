@@ -61,6 +61,9 @@ func parseTargets(data []byte, lookupSecret func(string) (string, bool)) ([]Targ
 		t := &targets[i]
 		t.applyDefaults()
 		t.statePath = filepath.Join(stateDir, t.Name+".json")
+		if !t.isEnabled() {
+			continue // a secret deleted together with its target must not fail the run
+		}
 		for key, val := range t.Headers {
 			expanded, err := expandPlaceholders(val, lookupSecret)
 			if err != nil {

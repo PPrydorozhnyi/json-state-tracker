@@ -46,10 +46,12 @@ func (f *Format) UnmarshalText(text []byte) error {
 type Target struct {
 	Headers     map[string]string `json:"headers,omitempty"`
 	Pagination  *Pagination       `json:"pagination,omitempty"` // nil = single page
+	Enabled     *bool             `json:"enabled,omitempty"`    // nil = true; false keeps config and state, but is not run
 	Name        string            `json:"name"`
 	Endpoint    string            `json:"endpoint"`
 	Format      Format            `json:"format,omitempty"`
 	TrackPath   string            `json:"track_path"`
+	ImagePath   string            `json:"image_path,omitempty"` // photo of each item, never part of the state
 	statePath   string            // derived from Name by the loader, not configured
 	TrackFields []string          `json:"track_fields,omitempty"`
 	Guard       Guard             `json:"guard,omitzero"`
@@ -66,6 +68,10 @@ type Pagination struct {
 type Guard struct {
 	ConfirmRuns     int     `json:"confirm_runs,omitzero"`      // default 2
 	MaxRemovedRatio float64 `json:"max_removed_ratio,omitzero"` // 0 = disabled
+}
+
+func (t *Target) isEnabled() bool {
+	return t.Enabled == nil || *t.Enabled
 }
 
 func (t *Target) applyDefaults() {
@@ -90,6 +96,9 @@ func (t *Target) validate() error {
 	}
 	if t.Format == FormatJSON && len(t.TrackFields) > 0 {
 		errs = append(errs, errors.New("track_fields is not supported for json, use a gjson multipath in track_path"))
+	}
+	if _, attr := parseHTMLPath(t.ImagePath); t.Format == FormatHTML && t.ImagePath != "" && attr == "" {
+		errs = append(errs, fmt.Errorf("image_path %q must end with @attr for html, e.g. img@src", t.ImagePath))
 	}
 	if t.Pagination != nil && t.Pagination.Max < 1 {
 		errs = append(errs, fmt.Errorf("pagination.max must be >= 1, got %d", t.Pagination.Max))

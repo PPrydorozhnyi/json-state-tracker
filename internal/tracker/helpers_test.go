@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/PuerkitoBio/goquery"
+	"github.com/antchfx/xmlquery"
 )
 
 const titlePath = ".right_part .title a"
@@ -102,6 +103,27 @@ func staticServer(t *testing.T, contentType string, body *atomic.Pointer[string]
 	return srv
 }
 
+func disableMessageDelay(t *testing.T) {
+	t.Helper()
+	saved := messageDelay
+	messageDelay = 0
+	t.Cleanup(func() { messageDelay = saved })
+}
+
+func extractHTML(doc *goquery.Document, path string, fields []string) []string {
+	values, _ := (&document{html: doc}).extract(path, fields) // only XPath can fail
+	return values
+}
+
+func extractXML(doc *xmlquery.Node, path string, fields []string) ([]string, error) {
+	return (&document{xml: doc}).extract(path, fields)
+}
+
+func extractJSON(data []byte, path string) []string {
+	values, _ := (&document{json: data}).extract(path, nil) // only XPath can fail
+	return values
+}
+
 func disablePageDelay(t *testing.T) {
 	t.Helper()
 	saved := pageDelay
@@ -122,16 +144,19 @@ func newTestTarget(t *testing.T, endpoint, trackPath string) *Target {
 	return target
 }
 
-// recordingNotifier collects messages and fails while isFailing is set.
+// recordingNotifier collects message texts and photo URLs (empty for text
+// messages) and fails while isFailing is set.
 type recordingNotifier struct {
 	messages  []string
+	photos    []string
 	isFailing bool
 }
 
-func (n *recordingNotifier) notify(_ context.Context, msg string) error {
+func (n *recordingNotifier) notify(_ context.Context, msg message) error {
 	if n.isFailing {
 		return errors.New("telegram down")
 	}
-	n.messages = append(n.messages, msg)
+	n.messages = append(n.messages, msg.text)
+	n.photos = append(n.photos, msg.photoURL)
 	return nil
 }

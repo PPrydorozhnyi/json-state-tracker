@@ -1,7 +1,8 @@
 package tracker
 
 import (
-	"encoding/json"
+	"encoding/json/jsontext"
+	json "encoding/json/v2"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -25,11 +26,9 @@ func loadSet(path string) (map[string]bool, error) {
 
 func saveSet(path string, set map[string]bool) error {
 	values := slices.Sorted(maps.Keys(set))
-	// Keep writing [] (not null) for an empty set.
-	if values == nil {
-		values = []string{}
-	}
-	data, err := json.MarshalIndent(values, "", "  ")
+	// Invalid UTF-8 from a badly encoded page is replaced rather than rejected:
+	// failing here, after the notification, would resend it on every run.
+	data, err := json.Marshal(values, jsontext.WithIndent("  "), jsontext.AllowInvalidUTF8(true))
 	if err != nil {
 		return err
 	}

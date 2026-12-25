@@ -9,6 +9,7 @@ import (
 	"mime"
 	"net/http"
 	"net/http/cookiejar"
+	"net/url"
 	"strings"
 	"time"
 
@@ -63,10 +64,11 @@ func newHTTPClient() *http.Client {
 }
 
 // document is a fetched response parsed once, so several paths can be
-// extracted from it without re-parsing. Exactly one field is set.
+// extracted from it without re-parsing. Exactly one of html, xml and json is set.
 type document struct {
 	html *goquery.Document
 	xml  *xmlquery.Node
+	base *url.URL // page URL that relative links are resolved against
 	json []byte
 }
 
@@ -81,7 +83,14 @@ func fetchDocument(ctx context.Context, endpoint string, t *Target) (*document, 
 			return nil, err
 		}
 	}
-	return parseDocument(body, format)
+	doc, err := parseDocument(body, format)
+	if err != nil {
+		return nil, err
+	}
+	if doc.base, err = url.Parse(endpoint); err != nil {
+		return nil, fmt.Errorf("parse page URL: %w", err)
+	}
+	return doc, nil
 }
 
 func parseDocument(body []byte, format Format) (*document, error) {

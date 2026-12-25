@@ -2,12 +2,19 @@ name: CI
 
 on:
   push:
-    # Bot commits of state files must not trigger CI. targets.json is not
-    # ignored: a test validates the committed config.
+    # Only code needs CI. Configuration changes start Poll instead, which
+    # validates targets.json before fetching anything.
     paths-ignore:
       - 'state/**'
       - '**.md'
+      - targets.json
+      - .github/workflows/poll.yml
   pull_request:
+    paths-ignore:
+      - 'state/**'
+      - '**.md'
+      - targets.json
+      - .github/workflows/poll.yml
   workflow_dispatch:
 
 permissions:

@@ -2,6 +2,7 @@ package tracker
 
 import (
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/PuerkitoBio/goquery"
@@ -11,17 +12,63 @@ import (
 
 const fieldSeparator = " | "
 
+// trackedItem is one track_path match. imageURL is kept apart from value,
+// because only value is compared and saved.
+type trackedItem struct {
+	value    string
+	imageURL string // absolute http(s) URL, empty when the item has no image
+}
+
 // extract returns values for path. fields apply to HTML and XML only; JSON
 // builds composite values with gjson multipaths instead.
 func (d *document) extract(path string, fields []string) ([]string, error) {
+	items, err := d.extractItems(path, fields, "")
+	if err != nil {
+		return nil, err
+	}
+	values := make([]string, 0, len(items))
+	for _, item := range items {
+		values = append(values, item.value)
+	}
+	return values, nil
+}
+
+// extractItems is extract plus the image of each match, read from imagePath
+// unless it is empty.
+func (d *document) extractItems(path string, fields []string, imagePath string) ([]trackedItem, error) {
 	switch {
 	case d.html != nil:
-		return extractHTML(d.html, path, fields), nil
+		return d.htmlItems(path, fields, imagePath), nil
 	case d.xml != nil:
-		return extractXML(d.xml, path, fields)
+		return d.xmlItems(path, fields, imagePath)
 	default:
-		return extractJSON(d.json, path), nil
+		return d.jsonItems(path, imagePath), nil
 	}
+}
+
+// firstImageURL returns the first candidate that is an http(s) URL once
+// resolved, which skips the data: URIs lazy-loading pages use as placeholders.
+func (d *document) firstImageURL(candidates []string) string {
+	for _, candidate := range candidates {
+		if candidate == "" {
+			continue
+		}
+		resolved := resolveURL(d.base, candidate)
+		if strings.HasPrefix(resolved, "http://") || strings.HasPrefix(resolved, "https://") {
+			return resolved
+		}
+	}
+	return ""
+}
+
+// resolveURL makes a relative ref absolute. Absolute and unparsable refs are
+// returned unchanged, so already saved values stay the same.
+func resolveURL(base *url.URL, ref string) string {
+	u, err := url.Parse(ref)
+	if base == nil || err != nil || u.IsAbs() {
+		return ref
+	}
+	return base.ResolveReference(u).String()
 }
 
 func toSet(values []string) map[string]bool {
@@ -32,17 +79,38 @@ func toSet(values []string) map[string]bool {
 	return set
 }
 
-func extractJSON(data []byte, path string) []string {
-	result := gjson.GetBytes(data, path)
-	arr := result.Array()
-	values := make([]string, 0, len(arr))
+// jsonItems treats imageKey as the name of a key inside each matched object.
+// A separate array path wouldn't work: gjson skips items without the key, so
+// images would shift to the wrong items.
+func (d *document) jsonItems(path, imageKey string) []trackedItem {
+	arr := gjson.GetBytes(d.json, path).Array()
+	items := make([]trackedItem, 0, len(arr))
 	for _, v := range arr {
-		values = append(values, v.String())
+		if imageKey == "" || !v.IsObject() {
+			items = append(items, trackedItem{value: v.String()})
+			continue
+		}
+		rest, image := cutKey(&v, imageKey)
+		items = append(items, trackedItem{value: rest, imageURL: d.firstImageURL([]string{image})})
 	}
-	return values
+	return items
 }
 
-// extractHTML finds all elements matching the CSS selector and collects their
+// cutKey returns the object's JSON without key, and the value of that key.
+func cutKey(object *gjson.Result, key string) (rest, cut string) {
+	var members []string
+	object.ForEach(func(k, v gjson.Result) bool {
+		if k.String() == key {
+			cut = v.String()
+		} else {
+			members = append(members, k.Raw+":"+v.Raw)
+		}
+		return true
+	})
+	return "{" + strings.Join(members, ",") + "}", cut
+}
+
+// htmlItems finds all elements matching the CSS selector and collects their
 // values in document order.
 //
 // track_path can optionally end with @attr to extract an attribute value
@@ -55,52 +123,69 @@ func extractJSON(data []byte, path string) []string {
 // built from those sub-selectors (see composeRecord).
 //
 // Empty values are silently skipped.
-func extractHTML(doc *goquery.Document, path string, fields []string) []string {
+func (d *document) htmlItems(path string, fields []string, imagePath string) []trackedItem {
 	selector, attr := parseHTMLPath(path)
 
-	var values []string
-	doc.Find(selector).Each(func(_ int, s *goquery.Selection) {
+	var items []trackedItem
+	d.html.Find(selector).Each(func(_ int, s *goquery.Selection) {
 		var val string
 		if len(fields) > 0 {
-			val = composeRecord(s, fields)
+			val = composeRecord(s, fields, d.base)
 		} else {
 			val = selectionValue(s, attr)
 		}
-		if val != "" {
-			values = append(values, val)
+		if val == "" {
+			return
 		}
+		item := trackedItem{value: val}
+		if imagePath != "" {
+			item.imageURL = d.firstImageURL(fieldValues(s, imagePath))
+		}
+		items = append(items, item)
 	})
-	return values
+	return items
 }
 
 // composeRecord evaluates each field selector relative to container and joins
 // the non-empty results with fieldSeparator. A field matching several
 // elements contributes all of their values, space-separated. A field with an
 // empty selector (e.g. "@data-date") reads the container element itself.
-func composeRecord(container *goquery.Selection, fields []string) string {
+// Relative href values are resolved against base, so links work in messages.
+func composeRecord(container *goquery.Selection, fields []string, base *url.URL) string {
 	parts := make([][]string, 0, len(fields))
 	for _, field := range fields {
-		selector, attr := parseHTMLPath(field)
-		matches := container
-		if selector != "" {
-			matches = container.Find(selector)
-		}
-		var fieldValues []string
-		matches.Each(func(_ int, s *goquery.Selection) {
-			if val := selectionValue(s, attr); val != "" {
-				fieldValues = append(fieldValues, val)
+		values := fieldValues(container, field)
+		if _, attr := parseHTMLPath(field); attr == "href" {
+			for i, val := range values {
+				values[i] = resolveURL(base, val)
 			}
-		})
-		parts = append(parts, fieldValues)
+		}
+		parts = append(parts, values)
 	}
 	return joinRecord(parts)
 }
 
+// fieldValues returns the non-empty values of field inside container.
+func fieldValues(container *goquery.Selection, field string) []string {
+	selector, attr := parseHTMLPath(field)
+	matches := container
+	if selector != "" {
+		matches = container.Find(selector)
+	}
+	var values []string
+	matches.Each(func(_ int, s *goquery.Selection) {
+		if val := selectionValue(s, attr); val != "" {
+			values = append(values, val)
+		}
+	})
+	return values
+}
+
 // joinRecord joins each field's values with spaces and the non-empty fields
 // with fieldSeparator.
-func joinRecord(fieldValues [][]string) string {
-	parts := make([]string, 0, len(fieldValues))
-	for _, values := range fieldValues {
+func joinRecord(recordFields [][]string) string {
+	parts := make([]string, 0, len(recordFields))
+	for _, values := range recordFields {
 		if len(values) > 0 {
 			parts = append(parts, strings.Join(values, " "))
 		}
@@ -133,43 +218,68 @@ func parseHTMLPath(path string) (selector, attr string) {
 	return path, ""
 }
 
-// extractXML evaluates an XPath expression and collects the text of each
+// xmlItems evaluates an XPath expression and collects the text of each
 // matched node (attribute nodes, e.g. "//link/@href", yield their value).
 // With fields, each match becomes a composite record of relative XPaths.
-func extractXML(doc *xmlquery.Node, path string, fields []string) ([]string, error) {
-	nodes, err := xmlquery.QueryAll(doc, path)
+func (d *document) xmlItems(path string, fields []string, imagePath string) ([]trackedItem, error) {
+	nodes, err := queryXML(d.xml, path)
 	if err != nil {
-		return nil, fmt.Errorf("xpath %q: %w", path, err)
+		return nil, err
 	}
-	values := make([]string, 0, len(nodes))
+	items := make([]trackedItem, 0, len(nodes))
 	for _, node := range nodes {
-		val := normalizeSpace(node.InnerText())
+		item := trackedItem{value: normalizeSpace(node.InnerText())}
 		if len(fields) > 0 {
-			if val, err = composeXMLRecord(node, fields); err != nil {
+			if item.value, err = composeXMLRecord(node, fields); err != nil {
 				return nil, err
 			}
 		}
-		if val != "" {
+		if item.value == "" {
+			continue
+		}
+		if imagePath != "" {
+			images, err := xmlFieldValues(node, imagePath)
+			if err != nil {
+				return nil, err
+			}
+			item.imageURL = d.firstImageURL(images)
+		}
+		items = append(items, item)
+	}
+	return items, nil
+}
+
+func composeXMLRecord(container *xmlquery.Node, fields []string) (string, error) {
+	parts := make([][]string, 0, len(fields))
+	for _, field := range fields {
+		values, err := xmlFieldValues(container, field)
+		if err != nil {
+			return "", err
+		}
+		parts = append(parts, values)
+	}
+	return joinRecord(parts), nil
+}
+
+// xmlFieldValues returns the non-empty values of field inside container.
+func xmlFieldValues(container *xmlquery.Node, field string) ([]string, error) {
+	nodes, err := queryXML(container, field)
+	if err != nil {
+		return nil, err
+	}
+	values := make([]string, 0, len(nodes))
+	for _, node := range nodes {
+		if val := normalizeSpace(node.InnerText()); val != "" {
 			values = append(values, val)
 		}
 	}
 	return values, nil
 }
 
-func composeXMLRecord(container *xmlquery.Node, fields []string) (string, error) {
-	parts := make([][]string, 0, len(fields))
-	for _, field := range fields {
-		nodes, err := xmlquery.QueryAll(container, field)
-		if err != nil {
-			return "", fmt.Errorf("xpath %q: %w", field, err)
-		}
-		fieldValues := make([]string, 0, len(nodes))
-		for _, node := range nodes {
-			if val := normalizeSpace(node.InnerText()); val != "" {
-				fieldValues = append(fieldValues, val)
-			}
-		}
-		parts = append(parts, fieldValues)
+func queryXML(node *xmlquery.Node, path string) ([]*xmlquery.Node, error) {
+	nodes, err := xmlquery.QueryAll(node, path)
+	if err != nil {
+		return nil, fmt.Errorf("xpath %q: %w", path, err)
 	}
-	return joinRecord(parts), nil
+	return nodes, nil
 }

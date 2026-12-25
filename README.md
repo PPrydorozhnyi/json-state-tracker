@@ -11,7 +11,7 @@ For every target in `targets.json`:
 1. Fetches the `endpoint` (JSON, HTML or XML), page by page if `pagination` is set
 2. Extracts values using `track_path` — a [gjson](https://github.com/tidwall/gjson) path for JSON, a CSS selector for HTML, an XPath for XML
 3. Compares the extracted set against the previously saved state in `state/<name>.json`
-4. Sends a Telegram message listing added/removed values (if any)
+4. Sends a Telegram message listing added/removed values (if any), with photos if `image_path` is set. The first run has nothing to compare with, so it sends every item as the baseline
 5. Saves the new set, but only after the message went out (see [Safety guards](#safety-guards))
 
 Targets run one after another. A failing target is reported to Telegram and doesn't stop the others; the run then exits with code 1.
@@ -44,6 +44,8 @@ Targets live in `targets.json` in the repo root (another path can be set with `T
 | `track_path` | yes | gjson path (JSON), CSS selector (HTML) or XPath (XML) extracting the values to track. For HTML append `@attr` to extract an attribute instead of text |
 | `format` | no | `html`, `json`, `xml` or `auto` (default). `auto` detects from the `Content-Type` header (see [Formats](#formats)) |
 | `track_fields` | no | HTML/XML only. Selectors evaluated inside each `track_path` match, joined into one record (see [Composite records](#composite-records)) |
+| `image_path` | no | Where to find the image of each item, to send new items as photos (see [Photos in messages](#photos-in-messages)) |
+| `enabled` | no | `false` keeps the target in the config but doesn't run it (see [Disabling a target](#disabling-a-target)). Default `true` |
 | `headers` | no | Extra HTTP headers; override the browser defaults. Values may contain `${NAME}` secret placeholders |
 | `pagination.max` | with `pagination` | Max number of pages to fetch, `>= 1` (see [Pagination](#pagination)) |
 | `pagination.param` | no | Page query parameter name. Default `page` |
@@ -52,6 +54,23 @@ Targets live in `targets.json` in the repo root (another path can be set with `T
 | `guard.max_removed_ratio` | no | Treat a scan as suspicious when more than this share of saved values disappears, e.g. `0.8`. Default `0` (off; only "everything gone" is suspicious) |
 
 The config is validated before anything is fetched. Unknown fields (e.g. a typo like `trak_path`) and invalid values fail the run with a message listing every problem.
+
+### Disabling a target
+
+Set `"enabled": false` to pause a target without deleting it:
+
+```json
+{
+  "name": "dynamo-tickets",
+  "enabled": false,
+  "endpoint": "https://fc-dynamo-kyiv.ticketsbox.com/",
+  "track_path": ".card:not(.card--archive) .card--content a"
+}
+```
+
+- A disabled target is not fetched and sends no messages. Its state file is kept.
+- Its config is still validated, but its `${NAME}` secrets are not resolved, so a deleted secret doesn't fail the run.
+- Once enabled again, the next run compares with the old state and reports everything that changed in between. Delete `state/<name>.json` first to start from a new baseline.
 
 ### Environment variables
 
@@ -316,6 +335,7 @@ Point `track_path` at the whole item (e.g. the event card) and list the parts to
 - Each HTML field supports the `@attr` suffix (XML fields use XPath `@attr`). A bare `@attr` (no selector, e.g. `@data-date`) reads the attribute of the matched container itself.
 - A field matching several elements contributes all of them, space-separated.
 - A field with no match is skipped; an item with no field values is skipped.
+- Relative `href` values in HTML fields become absolute links (`/uk/car_1.html` → `https://auto.ria.com/uk/car_1.html`), so they are clickable in Telegram. Absolute links are not changed.
 - Filter on the container with `:has(...)`, since `track_path` now selects the card, not the title.
 
 **Example — opera.com.ua concerts with tickets on sale, one record per performance:**
@@ -373,12 +393,51 @@ No `track_fields` needed (and not allowed with `"format": "json"`) — a gjson [
 
 **Note:** switching an existing target to a different record format (composite records, other fields) changes the values, so the first run reports every old value as removed and every new one as added. Delete `state/<name>.json` first to avoid that one noisy message.
 
+## Photos in messages
+
+Set `image_path` to receive each new item as a photo with the record as its caption. Items without an image are listed in the usual text message, and so are removed items.
+
+| Format | `image_path` | Example |
+|---|---|---|
+| HTML | CSS selector inside each `track_path` match, with `@attr` | `.gallery img@data-src` |
+| XML | XPath relative to each match | `enclosure/@url` |
+| JSON | Name of a key in the `track_path` multipath | `image` with `"track_path": "events.#.{id,title,image}"` |
+
+The first `http(s)` image of each item is used, and relative image URLs are made absolute. Lazy-loading pages often keep the real URL in `data-src` rather than `src`, so check the raw HTML (View Source), not only DevTools.
+
+**The image is not part of the tracked record** and is never saved in `state/`. Sites often serve the same photo from rotating CDN hosts, which would otherwise report every item as removed and added again. For JSON, the key is removed from the record for the same reason.
+
+**Example — MINI cars in Kyiv on auto.ria.com:**
+
+```json
+{
+  "name": "mini-kyiv",
+  "endpoint": "https://auto.ria.com/uk/search/?search_type=1&...",
+  "format": "html",
+  "track_path": "a.product-card:has(.grid-wrapper > div:nth-child(4) span:containsOwn(\"Київ\"))",
+  "track_fields": [".titleS", ".titleM", ".grid-wrapper > div:nth-child(1)", ".grid-wrapper > div:nth-child(4)", "@href"],
+  "image_path": ".product-card-gallery img@data-src",
+  "pagination": { "max": 2, "item_path": "a.product-card@href" }
+}
+```
+
+A new car arrives as its photo with this caption:
+
+```
+[mini-kyiv] Added:
+MINI Hatch 2019 | 17 000 $ | 40 тис. км | Київ | https://auto.ria.com/uk/auto_mini_hatch_32983796.html
+```
+
+The city filter in `track_path` is needed because the site fills up the results with cars from other cities, even when the search is limited to Kyiv.
+
+When a seller changes the price, title, mileage or city, the record changes, so the car is reported as added (photo with the new values) and removed (text with the old ones). Only the dollar price is tracked: the hryvnia price follows the exchange rate, which would report every car as changed.
+
 ## Safety guards
 
 The saved state is the only memory of what was already reported, so the tool refuses to overwrite it with results that look broken:
 
 - **Fetch failure** — the state is kept, the error is sent to Telegram, and the next scheduled run simply tries again. There are no in-run retries; the schedule is the retry.
-- **Telegram failure** — the state is saved only after the change message was delivered. If sending fails, the next run detects and sends the same change again.
+- **Telegram failure** — the state is saved only after every message was delivered, including the baseline of the first run. If sending fails, the next run sends all of the changes again, so messages that did go out may repeat.
 - **Suspicious result** — when every saved value disappears at once (or more than `guard.max_removed_ratio` of them), that usually means a broken selector, a changed layout or a block page, not real removals. The state is kept, one warning is sent, and the result is written to `state/<name>.pending.json`. Only when the same result repeats `guard.confirm_runs` runs in a row (default 2) it is accepted and reported as removals. If the page recovers in between, the pending result is dropped.
 - **Partial scan** — when a page after the first one fails, values on the unfetched pages would look removed. The tool reports only the **added** values and saves the union of old and new. On a first run (no state yet) nothing is saved.
 - **Response size** — bodies above 10 MB fail the target instead of being cut, since a truncated page would look like removals.
@@ -392,6 +451,12 @@ Cloudflare Bot Management checks the TLS fingerprint and runs a JavaScript chall
 ## Telegram messages
 
 Messages are prefixed with the target name, e.g. `[opera-december-concerts] State changed: ...`. Long change lists are split into several messages marked `(1/3)`, `(2/3)`, ... instead of being truncated. Link previews are disabled.
+
+The first run of a target sends `First run, baseline of N values` followed by all items. Delete `state/<name>.json` to get this list again.
+
+With `image_path`, each new item is a separate photo message, and Telegram downloads the image from its URL. If Telegram refuses the image (HTTP 400) or the caption is too long, the same text is sent with the image URL instead.
+
+Messages are sent one second apart. When Telegram answers with a rate limit (HTTP 429), the tool waits as long as Telegram asks, up to 2 minutes, and retries up to 4 times.
 
 ## Running locally
 
@@ -467,7 +532,13 @@ Create `~/Library/LaunchAgents/com.state-tracker.plist` and load it with `launch
 
 ## Running on GitHub Actions
 
-This repo includes a workflow at `.github/workflows/poll.yml` that runs on a schedule and commits `state/` back to the repo.
+This repo includes a workflow at `.github/workflows/poll.yml` that polls and commits `state/` back to the repo. It runs:
+
+- on a schedule
+- when `targets.json` or `poll.yml` changes on `main`, so a configuration change takes effect right away
+- manually (see [Run manually](#run-manually))
+
+Poll doesn't run tests or wait for CI. It validates `targets.json` before fetching anything, and reports a mistake to Telegram as `Bad config: ...`.
 
 ### Setup
 
@@ -517,7 +588,7 @@ Click **Actions > Poll endpoint > Run workflow** to trigger a run at any time, r
 Either:
 
 - **Disable the workflow**: Actions > Poll endpoint > three-dot menu > Disable workflow
-- **Remove the schedule trigger**: delete the `schedule` block from `poll.yml`, keeping only `workflow_dispatch` for manual runs
+- **Remove the schedule trigger**: delete the `schedule` block from `poll.yml`, keeping `push` (configuration changes) and `workflow_dispatch` (manual runs)
 
 ## Migrating from the env-variable setup
 

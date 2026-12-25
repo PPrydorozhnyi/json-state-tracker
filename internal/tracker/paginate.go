@@ -15,9 +15,25 @@ var pageDelay = 500 * time.Millisecond
 // scanResult is the merged set of values from one target.
 type scanResult struct {
 	values map[string]bool
+	// images maps a record, exactly as in values, to its photo URL. It is
+	// never saved: CDN hosts rotate, which would look like changed records.
+	images map[string]string
 	// partialErr is set when a page after the first one failed, so values
 	// are missing whatever the remaining pages hold.
 	partialErr error
+}
+
+func newScanResult() scanResult {
+	return scanResult{values: map[string]bool{}, images: map[string]string{}}
+}
+
+func (r *scanResult) add(items []trackedItem) {
+	for _, item := range items {
+		r.values[item.value] = true
+		if item.imageURL != "" {
+			r.images[item.value] = item.imageURL
+		}
+	}
 }
 
 func scanTarget(ctx context.Context, t *Target) (scanResult, error) {
@@ -28,11 +44,13 @@ func scanTarget(ctx context.Context, t *Target) (scanResult, error) {
 	if err != nil {
 		return scanResult{}, err
 	}
-	values, err := doc.extract(t.TrackPath, t.TrackFields)
+	items, err := doc.extractItems(t.TrackPath, t.TrackFields, t.ImagePath)
 	if err != nil {
 		return scanResult{}, err
 	}
-	return scanResult{values: toSet(values)}, nil
+	result := newScanResult()
+	result.add(items)
+	return result, nil
 }
 
 // fetchAllPages walks pages 0..Max-1 sequentially and merges track_path
@@ -41,7 +59,7 @@ func scanTarget(ctx context.Context, t *Target) (scanResult, error) {
 // that is not the last one.
 func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 	p := t.Pagination
-	merged := map[string]bool{}
+	merged := newScanResult()
 	var prevItems []string
 
 	for page := range p.Max {
@@ -62,7 +80,8 @@ func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 				return scanResult{}, err
 			}
 			t.logf("page %d: fetch failed, stopping pagination: %v", page, err)
-			return scanResult{values: merged, partialErr: fmt.Errorf("page %d: %w", page, err)}, nil
+			merged.partialErr = fmt.Errorf("page %d: %w", page, err)
+			return merged, nil
 		}
 
 		items, err := doc.extract(p.ItemPath, nil)
@@ -86,22 +105,18 @@ func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 		}
 		prevItems = items
 
-		matches := items
-		if t.TrackPath != p.ItemPath || len(t.TrackFields) > 0 {
-			if matches, err = doc.extract(t.TrackPath, t.TrackFields); err != nil {
-				return scanResult{}, err
-			}
+		matches, err := doc.extractItems(t.TrackPath, t.TrackFields, t.ImagePath)
+		if err != nil {
+			return scanResult{}, err
 		}
 		t.logf("page %d: %d items, %d matches", page, len(items), len(matches))
-		for _, v := range matches {
-			merged[v] = true
-		}
+		merged.add(matches)
 
 		if page == p.Max-1 {
 			t.logf("page %d: pagination.max=%d reached, stopping pagination", page, p.Max)
 		}
 	}
-	return scanResult{values: merged}, nil
+	return merged, nil
 }
 
 // sleepContext waits d but returns early on cancellation, so Ctrl+C or

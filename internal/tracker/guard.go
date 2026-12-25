@@ -80,7 +80,7 @@ func confirmScan(ctx context.Context, t *Target, oldSet, newSet map[string]bool,
 			"State kept; the result is accepted if it repeats %d more run(s).",
 			t.Name, t.Endpoint, len(removed), len(oldSet), t.Guard.ConfirmRuns-runs)
 		// The warning is informational; state is already protected if it fails.
-		if err := notify(ctx, msg); err != nil {
+		if err := notify(ctx, message{text: msg}); err != nil {
 			t.logf("telegram notify failed: %v", err)
 		}
 	}

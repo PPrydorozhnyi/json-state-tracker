@@ -5,6 +5,13 @@ name: Poll endpoint
 on:
 #  schedule:
 #    - cron: '17 */6 * * *'
+  # Apply configuration changes right away. State commits can't loop: state/ is
+  # not listed, and pushes made with GITHUB_TOKEN don't start workflows.
+  push:
+    branches: [ main ]
+    paths:
+      - targets.json
+      - .github/workflows/poll.yml
   workflow_dispatch:
 
 permissions:
@@ -29,8 +36,8 @@ jobs:
         uses: actions/cache@v6
         with:
           path: poller
-          # Test files included so a test-only change still runs the tests.
-          key: poller-${{ hashFiles('main.go', 'internal/**/*.go', 'go.mod', 'go.sum') }}
+          # Test files don't affect the binary; CI runs the tests.
+          key: poller-${{ hashFiles('main.go', 'internal/**/*.go', '!internal/**/*_test.go', 'go.mod', 'go.sum') }}
 
       - name: Set up Go (only if source changed)
         if: steps.cache.outputs.cache-hit != 'true'
@@ -38,10 +45,6 @@ jobs:
         with:
           # Single source of truth for the Go version.
           go-version-file: go.mod
-
-      - name: Vet and test
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: go vet . ./internal/... && go test . ./internal/...
 
       - name: Compile binary
         if: steps.cache.outputs.cache-hit != 'true'

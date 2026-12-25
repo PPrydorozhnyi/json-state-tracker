@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io/fs"
 	"maps"
+	"slices"
+	"strings"
 )
 
 // trackTarget scans one target, reports changes and saves the new state. The
@@ -35,20 +37,32 @@ func trackTarget(ctx context.Context, t *Target, notify notifyFunc) error {
 	if err != nil || !isAccepted {
 		return err
 	}
-	if err := applyChanges(ctx, t, oldSet, scan.values, notify); err != nil {
+	if err := applyChanges(ctx, t, oldSet, scan, notify); err != nil {
 		return err
 	}
 	return removeFile(pendingPath(t.statePath))
 }
 
+// saveBaseline sends every item of the first scan, then saves it as the state
+// that later runs are compared with.
 func saveBaseline(ctx context.Context, t *Target, scan scanResult, notify notifyFunc) error {
 	if scan.partialErr != nil {
 		t.logf("partial scan on first run, baseline not saved")
-		return notify(ctx, fmt.Sprintf("[%s] Partial scan of %s (%v), baseline not saved.", t.Name, t.Endpoint, scan.partialErr))
+		return notify(ctx, message{text: fmt.Sprintf("[%s] Partial scan of %s (%v), baseline not saved.", t.Name, t.Endpoint, scan.partialErr)})
 	}
 	t.logf("first run, saving baseline of %d values", len(scan.values))
-	if err := notify(ctx, fmt.Sprintf("[%s] First run, saving baseline of %d values.", t.Name, len(scan.values))); err != nil {
-		t.logf("telegram notify failed: %v", err)
+	photos, rest := photoMessages(t, "Baseline", slices.Sorted(maps.Keys(scan.values)), scan.images)
+
+	var text strings.Builder
+	fmt.Fprintf(&text, "[%s] First run, baseline of %d values: %s\n", t.Name, len(scan.values), t.Endpoint)
+	if len(rest) > 0 {
+		text.WriteString("\n")
+	}
+	for _, v := range rest {
+		fmt.Fprintf(&text, "  %s\n", v)
+	}
+	if err := notifyAll(ctx, notify, slices.Insert(photos, 0, message{text: text.String()})); err != nil {
+		return err
 	}
 	return saveSet(t.statePath, scan.values)
 }
@@ -57,13 +71,14 @@ func saveBaseline(ctx context.Context, t *Target, scan scanResult, notify notify
 // otherwise be reported as removed. The saved state becomes old ∪ new.
 func applyPartialScan(ctx context.Context, t *Target, oldSet map[string]bool, scan scanResult, notify notifyFunc) error {
 	added, _ := diffSets(oldSet, scan.values)
-	msg := fmt.Sprintf("[%s] Partial scan of %s (%v), removals not checked.", t.Name, t.Endpoint, scan.partialErr)
-	if len(added) > 0 {
-		msg += "\n\n" + formatChanges(t, added, nil)
+	photos, rest := photoMessages(t, "Added", added, scan.images)
+	text := fmt.Sprintf("[%s] Partial scan of %s (%v), removals not checked.", t.Name, t.Endpoint, scan.partialErr)
+	if len(rest) > 0 {
+		text += "\n\n" + formatChanges(t, rest, nil)
 	}
 	t.logf("partial scan, %d added", len(added))
-	if err := notify(ctx, msg); err != nil {
-		return fmt.Errorf("notify failed, state not updated so the next run resends: %w", err)
+	if err := notifyAll(ctx, notify, slices.Insert(photos, 0, message{text: text})); err != nil {
+		return err
 	}
 	if len(added) == 0 {
 		return nil
@@ -73,15 +88,30 @@ func applyPartialScan(ctx context.Context, t *Target, oldSet map[string]bool, sc
 	return saveSet(t.statePath, merged)
 }
 
-func applyChanges(ctx context.Context, t *Target, oldSet, newSet map[string]bool, notify notifyFunc) error {
-	added, removed := diffSets(oldSet, newSet)
+func applyChanges(ctx context.Context, t *Target, oldSet map[string]bool, scan scanResult, notify notifyFunc) error {
+	added, removed := diffSets(oldSet, scan.values)
 	if len(added) == 0 && len(removed) == 0 {
 		t.logf("no change")
 		return nil
 	}
-	if err := notify(ctx, formatChanges(t, added, removed)); err != nil {
-		return fmt.Errorf("notify failed, state not updated so the next run resends: %w", err)
+	messages, rest := photoMessages(t, "Added", added, scan.images)
+	if len(rest) > 0 || len(removed) > 0 {
+		messages = append(messages, message{text: formatChanges(t, rest, removed)})
+	}
+	if err := notifyAll(ctx, notify, messages); err != nil {
+		return err
 	}
 	t.logf("change detected (%d added, %d removed), notification sent", len(added), len(removed))
-	return saveSet(t.statePath, newSet)
+	return saveSet(t.statePath, scan.values)
+}
+
+// notifyAll sends messages in order and stops at the first failure. Callers
+// must not save the state then, so that the next run resends.
+func notifyAll(ctx context.Context, notify notifyFunc, messages []message) error {
+	for i, msg := range messages {
+		if err := notify(ctx, msg); err != nil {
+			return fmt.Errorf("notify failed (%d of %d sent), state not updated so the next run resends: %w", i, len(messages), err)
+		}
+	}
+	return nil
 }
