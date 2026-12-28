@@ -1,133 +1,112 @@
 package tracker
 
 import (
-	"context"
-	"encoding/json/jsontext"
-	json "encoding/json/v2"
-	"errors"
-	"fmt"
-	"io/fs"
 	"maps"
-	"os"
-	"path/filepath"
 	"slices"
-	"strings"
 )
 
-// pendingScan is a suspicious scan waiting for confirmation by later runs.
-type pendingScan struct {
-	Values []string `json:"values"` // item keys
-	Runs   int      `json:"runs"`
+// Removal counts are evidence only when the removal guard trips.
+type guardIssue struct {
+	EmptiedFields []string `json:"emptied_fields,omitempty"`
+	Removed       int      `json:"removed,omitzero"`
+	Total         int      `json:"total,omitzero"`
 }
 
-// pendingPath is the state path with a ".pending" infix, e.g.
-// state/opera.json -> state/opera.pending.json.
-func pendingPath(statePath string) string {
-	return strings.TrimSuffix(statePath, ".json") + ".pending.json"
+func (i guardIssue) isSuspicious() bool {
+	return i.Removed > 0 || len(i.EmptiedFields) > 0
 }
 
-// suspicion explains why a scan more likely means a broken selector or a
-// blocked page than real changes, or returns "" for a normal scan. Suspicious
-// is: everything gone, more than MaxRemovedRatio of the saved items gone, or a
-// field that lost its value in every item.
-func (g Guard) suspicion(oldItems, newItems map[string]trackedItem) string {
-	if len(oldItems) == 0 {
-		return ""
+func (i guardIssue) matches(other guardIssue) bool {
+	return i.Removed == other.Removed && i.Total == other.Total &&
+		slices.Equal(i.EmptiedFields, other.EmptiedFields)
+}
+
+func (g Guard) inspect(c scanComparison) guardIssue {
+	total := len(c.oldItems)
+	if total == 0 {
+		return guardIssue{}
+	}
+	issue := guardIssue{EmptiedFields: emptiedFields(c)}
+	if c.scan.partialErr != nil {
+		return issue
 	}
 	removed := 0
-	for key := range oldItems {
-		if _, isPresent := newItems[key]; !isPresent {
+	for key := range c.oldItems {
+		if _, isPresent := c.scan.items[key]; !isPresent {
 			removed++
 		}
 	}
-	isRatioExceeded := g.MaxRemovedRatio > 0 && float64(removed)/float64(len(oldItems)) > g.MaxRemovedRatio
-	if len(newItems) == 0 || isRatioExceeded {
-		return fmt.Sprintf("%d of %d values gone", removed, len(oldItems))
+	if len(c.scan.items) == 0 || (g.MaxRemovedRatio > 0 && float64(removed)/float64(total) > g.MaxRemovedRatio) {
+		issue.Removed, issue.Total = removed, total
 	}
-	if path := emptiedField(oldItems, newItems); path != "" {
-		return fmt.Sprintf("field %q is empty in every item", path)
-	}
-	return ""
+	return issue
 }
 
-// emptiedField returns a field that some saved item has a value for, but no new
-// item does. Fields no longer in track_fields don't count.
-func emptiedField(oldItems, newItems map[string]trackedItem) string {
-	isFilled := map[string]bool{} // by path, for fields the new scan has read
-	for _, item := range newItems {
-		for path, val := range item.fields {
-			isFilled[path] = isFilled[path] || val != ""
+// Only fields actually read in this scan can have emptied. A dropped
+// selector or a page with no items provides no evidence of field loss.
+func emptiedFields(c scanComparison) []string {
+	isFilled := make(map[string]bool)
+	for _, item := range c.scan.items {
+		for name, val := range item.fields {
+			isFilled[name] = isFilled[name] || val != ""
 		}
 	}
-	for _, item := range oldItems {
-		for _, path := range slices.Sorted(maps.Keys(item.fields)) {
-			if filled, isRead := isFilled[path]; isRead && !filled && item.fields[path] != "" {
-				return path
+	emptied := make(map[string]struct{})
+	for _, item := range c.oldItems {
+		for name, val := range item.fields {
+			if filled, isRead := isFilled[name]; isRead && !filled && val != "" {
+				emptied[name] = struct{}{}
 			}
 		}
 	}
-	return ""
+	return slices.Sorted(maps.Keys(emptied))
 }
 
-// confirmScan decides whether newItems may replace oldItems. A suspicious scan
-// is held in the pending file and accepted only once the same items repeat
-// Guard.ConfirmRuns runs in a row: legit emptying (sold out, month over) must
-// not alert forever, while a one-off broken page must not wipe the state.
-func confirmScan(ctx context.Context, t *Target, oldItems, newItems map[string]trackedItem, notify notifyFunc) (isAccepted bool, err error) {
-	reason := t.Guard.suspicion(oldItems, newItems)
-	if reason == "" {
-		return true, nil
-	}
-	path := pendingPath(t.statePath)
-	pending, err := loadPending(path)
-	if err != nil {
-		return false, err
-	}
-	keys := slices.Sorted(maps.Keys(newItems))
-	runs := 1
-	if slices.Equal(pending.Values, keys) {
-		runs = pending.Runs + 1
-	}
-	if runs >= t.Guard.ConfirmRuns {
-		t.logf("suspicious scan confirmed by %d runs, accepting it", runs)
-		return true, nil
-	}
+type guardDecision struct {
+	pending           pendingScan
+	isAccepted        bool
+	shouldWarn        bool
+	shouldResetStreak bool
+}
 
-	if err := savePending(path, pendingScan{Values: keys, Runs: runs}); err != nil {
-		return false, err
-	}
-	t.logf("suspicious scan: %s, state kept (run %d of %d)", reason, runs, t.Guard.ConfirmRuns)
-	if runs == 1 {
-		msg := fmt.Sprintf("[%s] Suspicious scan of %s: %s (selector broken or page blocked?). "+
-			"State kept; the result is accepted if it repeats %d more run(s).",
-			t.Name, t.Endpoint, reason, t.Guard.ConfirmRuns-runs)
-		// The warning is informational; state is already protected if it fails.
-		if err := notify(ctx, message{text: msg}); err != nil {
-			t.logf("telegram notify failed: %v", err)
+// A partial scan can disprove a streak, but missing pages cannot confirm one.
+func (g Guard) decide(scan scanResult, issue guardIssue, previous pendingScan) guardDecision {
+	if scan.partialErr != nil {
+		return guardDecision{
+			isAccepted:        !issue.isSuspicious(),
+			shouldResetStreak: previous.disprovedBy(scan.items),
 		}
 	}
-	return false, nil
+	if !issue.isSuspicious() {
+		return guardDecision{isAccepted: true}
+	}
+	keys := slices.Sorted(maps.Keys(scan.items))
+	runs := 1
+	if previous.Issue.matches(issue) && slices.Equal(previous.Keys, keys) {
+		runs += previous.Runs
+	}
+	if runs >= g.ConfirmRuns {
+		return guardDecision{isAccepted: true}
+	}
+	return guardDecision{
+		shouldWarn: runs == 1,
+		pending:    pendingScan{Keys: keys, Issue: issue, Runs: runs},
+	}
 }
 
-func loadPending(path string) (pendingScan, error) {
-	data, err := os.ReadFile(filepath.Clean(path))
-	if errors.Is(err, fs.ErrNotExist) {
-		return pendingScan{}, nil
+func (p pendingScan) disprovedBy(items map[string]trackedItem) bool {
+	if p.Runs == 0 {
+		return false
 	}
-	if err != nil {
-		return pendingScan{}, err
+	for key, item := range items {
+		if _, isKnown := slices.BinarySearch(p.Keys, key); !isKnown {
+			return true
+		}
+		for _, name := range p.Issue.EmptiedFields {
+			if item.fields[name] != "" {
+				return true
+			}
+		}
 	}
-	var pending pendingScan
-	if err := json.Unmarshal(data, &pending); err != nil {
-		return pendingScan{}, fmt.Errorf("parse pending file: %w", err)
-	}
-	return pending, nil
-}
-
-func savePending(path string, pending pendingScan) error {
-	data, err := json.Marshal(pending, jsontext.WithIndent("  "), jsontext.AllowInvalidUTF8(true))
-	if err != nil {
-		return err
-	}
-	return writeFileAtomic(path, data)
+	return false
 }

@@ -18,52 +18,116 @@ const (
 // targetNamePattern keeps names safe to use as state file names.
 var targetNamePattern = regexp.MustCompile(`^[a-z0-9-]+$`)
 
-// Format selects how a response body is parsed.
+// Format selects how a response body is parsed and which path syntax applies.
 type Format string
 
 // Supported formats.
 const (
-	FormatAuto Format = "" // detect from Content-Type
 	FormatHTML Format = "html"
 	FormatJSON Format = "json"
 	FormatXML  Format = "xml"
 )
 
-// UnmarshalText rejects unknown formats at config load instead of at fetch.
+// UnmarshalText rejects unknown or implicit formats at config load.
 func (f *Format) UnmarshalText(text []byte) error {
 	switch parsed := Format(text); parsed {
-	case FormatAuto, FormatHTML, FormatJSON, FormatXML:
+	case FormatHTML, FormatJSON, FormatXML:
 		*f = parsed
 		return nil
-	case "auto":
-		*f = FormatAuto
-		return nil
 	default:
-		return fmt.Errorf("unknown format %q, want auto, html, json or xml", text)
+		return fmt.Errorf("unknown format %q, want html, json or xml", text)
 	}
 }
 
-// Target is one tracked endpoint from targets.json.
-type Target struct {
-	Headers     map[string]string `json:"headers,omitempty"`
-	Pagination  *Pagination       `json:"pagination,omitempty"` // nil = single page
-	Enabled     *bool             `json:"enabled,omitempty"`    // nil = true; false keeps config and state, but is not run
-	Name        string            `json:"name"`
-	Endpoint    string            `json:"endpoint"`
-	Format      Format            `json:"format,omitempty"`
-	TrackPath   string            `json:"track_path"`
-	ImagePath   string            `json:"image_path,omitempty"` // photo of each item, never part of the state
-	statePath   string            // derived from Name by the loader, not configured
-	TrackFields []string          `json:"track_fields,omitempty"`
-	ItemKey     []string          `json:"item_key,omitempty"` // identifies an item, so edited fields are reported as changes
-	Guard       Guard             `json:"guard,omitzero"`
+// FieldMode controls whether a field participates in change tracking, message
+// display, or both.
+type FieldMode string
+
+// Supported field modes.
+const (
+	FieldModeBoth        FieldMode = "both"
+	FieldModeDisplayOnly FieldMode = "display_only"
+	FieldModeTrackOnly   FieldMode = "track_only"
+)
+
+// UnmarshalText rejects unknown field modes at config load.
+func (m *FieldMode) UnmarshalText(text []byte) error {
+	switch parsed := FieldMode(text); parsed {
+	case "", FieldModeBoth:
+		*m = FieldModeBoth
+		return nil
+	case FieldModeDisplayOnly, FieldModeTrackOnly:
+		*m = parsed
+		return nil
+	default:
+		return fmt.Errorf("unknown field mode %q, want both, display_only or track_only", text)
+	}
 }
 
-// Pagination walks pages 0..Max-1 through the Param query parameter.
+// targetConfig is the strict JSON schema decoded from targets.json before
+// validation and resolution into a runtime Target.
+type targetConfig struct {
+	Headers    map[string]string `json:"headers,omitempty"`
+	Pagination *paginationConfig `json:"pagination,omitempty"`
+	Enabled    *bool             `json:"enabled,omitempty"`
+	Name       string            `json:"name"`
+	Endpoint   string            `json:"endpoint"`
+	Format     Format            `json:"format"`
+	ItemPath   string            `json:"item_path"`
+	ImagePath  string            `json:"image_path,omitempty"`
+	ItemKey    []string          `json:"item_key,omitempty"`
+	Fields     []fieldConfig     `json:"fields"`
+	Guard      Guard             `json:"guard,omitzero"`
+}
+
+type fieldConfig struct {
+	Threshold *thresholdConfig `json:"threshold,omitempty"`
+	Name      string           `json:"name"`
+	Path      string           `json:"path"`
+	Mode      FieldMode        `json:"mode,omitempty"`
+}
+
+type paginationConfig struct {
+	Param         string `json:"param,omitempty"`
+	PageItemsPath string `json:"page_items_path,omitempty"`
+	Start         int    `json:"start,omitzero"`
+	MaxPages      int    `json:"max_pages"`
+}
+
+// Field is a validated, resolved extraction rule belonging to a Target.
+type Field struct {
+	Threshold *Threshold
+	Name      string
+	Path      string
+	Mode      FieldMode
+}
+
+func (f Field) isTracked() bool   { return f.Mode != FieldModeDisplayOnly }
+func (f Field) isDisplayed() bool { return f.Mode != FieldModeTrackOnly }
+
+// Target is a validated, ready-to-run endpoint with all defaults and field
+// subsets resolved at load time.
+type Target struct {
+	Headers    map[string]string
+	Pagination *Pagination
+	Name       string
+	Endpoint   string
+	Format     Format
+	ItemPath   string
+	ImagePath  string
+	ItemKey    []string
+	Fields     fieldSet
+	Guard      Guard
+	Enabled    bool
+}
+
+// Pagination walks MaxPages pages starting at Start through the Param query
+// parameter, using PageItemsPath to detect empty or repeated pages.
 type Pagination struct {
-	Param    string `json:"param,omitempty"`     // default "page"
-	ItemPath string `json:"item_path,omitempty"` // default Target.TrackPath
-	Max      int    `json:"max"`
+	Param         string
+	PageItemsPath string
+	Start         int
+	MaxPages      int
 }
 
 // Guard protects the saved state from scans that look broken rather than real.
@@ -72,49 +136,81 @@ type Guard struct {
 	MaxRemovedRatio float64 `json:"max_removed_ratio,omitzero"` // 0 = disabled
 }
 
-func (t *Target) isEnabled() bool {
-	return t.Enabled == nil || *t.Enabled
-}
-
-func (t *Target) applyDefaults() {
-	if t.Pagination != nil {
-		t.Pagination.Param = cmp.Or(t.Pagination.Param, defaultPageParam)
-		t.Pagination.ItemPath = cmp.Or(t.Pagination.ItemPath, t.TrackPath)
-	}
-	t.Guard.ConfirmRuns = cmp.Or(t.Guard.ConfirmRuns, defaultConfirmRuns)
-}
-
-// validate reports every problem at once, so one config edit can fix them all.
-func (t *Target) validate() error {
+// buildTarget validates cfg and resolves defaults once so runtime code never
+// has to re-interpret missing config fields.
+func buildTarget(cfg *targetConfig) (Target, error) {
 	var errs []error
-	if !targetNamePattern.MatchString(t.Name) {
-		errs = append(errs, fmt.Errorf("name %q must match %s", t.Name, targetNamePattern))
+	if !targetNamePattern.MatchString(cfg.Name) {
+		errs = append(errs, fmt.Errorf("name %q must match %s", cfg.Name, targetNamePattern))
 	}
-	if err := validateEndpoint(t.Endpoint); err != nil {
+	if err := validateEndpoint(cfg.Endpoint); err != nil {
 		errs = append(errs, err)
 	}
-	if t.TrackPath == "" {
-		errs = append(errs, errors.New("track_path is required"))
+	if cfg.Format == "" {
+		errs = append(errs, errors.New("format is required (html, json or xml)"))
 	}
-	if len(t.ItemKey) > 0 && len(t.TrackFields) == 0 {
-		errs = append(errs, errors.New("item_key needs track_fields, since changes are compared field by field"))
+	if cfg.ItemPath == "" {
+		errs = append(errs, errors.New("item_path is required"))
 	}
-	if slices.Contains(t.ItemKey, "") || slices.Contains(t.TrackFields, "") {
-		errs = append(errs, errors.New("item_key and track_fields must not contain empty paths"))
+	if slices.Contains(cfg.ItemKey, "") {
+		errs = append(errs, errors.New("item_key must not contain empty paths"))
 	}
-	if _, attr := parseHTMLPath(t.ImagePath); t.Format == FormatHTML && t.ImagePath != "" && attr == "" {
-		errs = append(errs, fmt.Errorf("image_path %q must end with @attr for html, e.g. img@src", t.ImagePath))
+	if _, attr := parseHTMLPath(cfg.ImagePath); cfg.Format == FormatHTML && cfg.ImagePath != "" && attr == "" {
+		errs = append(errs, fmt.Errorf("image_path %q must end with @attr for html, e.g. img@src", cfg.ImagePath))
 	}
-	if t.Pagination != nil && t.Pagination.Max < 1 {
-		errs = append(errs, fmt.Errorf("pagination.max must be >= 1, got %d", t.Pagination.Max))
+
+	fields, fieldErrs := buildFields(cfg.Fields, cfg.ItemKey)
+	errs = append(errs, fieldErrs...)
+
+	pagination, pageErrs := buildPagination(cfg.Pagination, cfg.ItemPath)
+	errs = append(errs, pageErrs...)
+
+	guard := cfg.Guard
+	if guard.ConfirmRuns == 0 {
+		guard.ConfirmRuns = defaultConfirmRuns
 	}
-	if t.Guard.ConfirmRuns < 1 {
-		errs = append(errs, fmt.Errorf("guard.confirm_runs must be >= 1, got %d", t.Guard.ConfirmRuns))
+	if guard.ConfirmRuns < 1 {
+		errs = append(errs, fmt.Errorf("guard.confirm_runs must be >= 1, got %d", guard.ConfirmRuns))
 	}
-	if ratio := t.Guard.MaxRemovedRatio; ratio < 0 || ratio >= 1 {
-		errs = append(errs, fmt.Errorf("guard.max_removed_ratio must be in [0, 1), got %v", ratio))
+	if guard.MaxRemovedRatio < 0 || guard.MaxRemovedRatio >= 1 {
+		errs = append(errs, fmt.Errorf("guard.max_removed_ratio must be in [0, 1), got %v", guard.MaxRemovedRatio))
 	}
-	return errors.Join(errs...)
+
+	if err := errors.Join(errs...); err != nil {
+		return Target{}, err
+	}
+	return Target{
+		Name:       cfg.Name,
+		Enabled:    cfg.Enabled == nil || *cfg.Enabled,
+		Endpoint:   cfg.Endpoint,
+		Format:     cfg.Format,
+		ItemPath:   cfg.ItemPath,
+		ImagePath:  cfg.ImagePath,
+		ItemKey:    slices.Clone(cfg.ItemKey),
+		Fields:     fields,
+		Headers:    cfg.Headers,
+		Pagination: pagination,
+		Guard:      guard,
+	}, nil
+}
+
+func buildPagination(cfg *paginationConfig, itemPath string) (*Pagination, []error) {
+	if cfg == nil {
+		return nil, nil
+	}
+	var errs []error
+	if cfg.Start < 0 {
+		errs = append(errs, fmt.Errorf("pagination.start must be >= 0, got %d", cfg.Start))
+	}
+	if cfg.MaxPages < 1 {
+		errs = append(errs, fmt.Errorf("pagination.max_pages must be >= 1, got %d", cfg.MaxPages))
+	}
+	return &Pagination{
+		Param:         cmp.Or(cfg.Param, defaultPageParam),
+		PageItemsPath: cmp.Or(cfg.PageItemsPath, itemPath),
+		Start:         cfg.Start,
+		MaxPages:      cfg.MaxPages,
+	}, errs
 }
 
 func validateEndpoint(endpoint string) error {
@@ -129,27 +225,6 @@ func validateEndpoint(endpoint string) error {
 		return fmt.Errorf("endpoint %q must be an absolute http(s) URL", endpoint)
 	}
 	return nil
-}
-
-// validateTargets validates each target and checks names are unique, since
-// two targets sharing a name would overwrite each other's state file.
-func validateTargets(targets []Target) error {
-	if len(targets) == 0 {
-		return errors.New("no targets configured")
-	}
-	var errs []error
-	seen := make(map[string]bool, len(targets))
-	for i := range targets {
-		t := &targets[i]
-		if err := t.validate(); err != nil {
-			errs = append(errs, fmt.Errorf("target %d (%s): %w", i, t.Name, err))
-		}
-		if seen[t.Name] {
-			errs = append(errs, fmt.Errorf("target %d: duplicate name %q", i, t.Name))
-		}
-		seen[t.Name] = true
-	}
-	return errors.Join(errs...)
 }
 
 func (t *Target) logf(format string, args ...any) {

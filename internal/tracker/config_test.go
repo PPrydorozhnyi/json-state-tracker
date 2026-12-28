@@ -3,7 +3,6 @@ package tracker
 import (
 	"os"
 	"path/filepath"
-	"reflect"
 	"strings"
 	"testing"
 )
@@ -15,10 +14,15 @@ func TestParseTargets(t *testing.T) {
 		"name": "opera",
 		"endpoint": "https://opera.com.ua/afisha?month=01-12-2026",
 		"format": "html",
-		"track_path": ".item",
-		"track_fields": [".date", ".title a"],
+		"item_path": ".item",
+		"item_key": ["@data-id"],
+		"fields": [
+			{"name": "date", "path": ".date"},
+			{"name": "price", "path": ".price", "threshold": {"absolute": 30}},
+			{"name": "link", "path": "@href", "mode": "display_only"}
+		],
 		"headers": {"Cookie": "session=${OPERA_COOKIE}", "Referer": "https://opera.com.ua/"},
-		"pagination": {"max": 3, "item_path": ".right_part .title a"},
+		"pagination": {"start": 1, "max_pages": 3, "page_items_path": ".right_part .title a"},
 		"guard": {"confirm_runs": 3, "max_removed_ratio": 0.8}
 	}]`)
 	lookup := func(name string) (string, bool) {
@@ -32,34 +36,45 @@ func TestParseTargets(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error %v", err)
 	}
-	want := Target{
-		Name:        "opera",
-		Endpoint:    "https://opera.com.ua/afisha?month=01-12-2026",
-		Format:      FormatHTML,
-		TrackPath:   ".item",
-		TrackFields: []string{".date", ".title a"},
-		Headers:     map[string]string{"Cookie": "session=abc", "Referer": "https://opera.com.ua/"},
-		Pagination:  &Pagination{Max: 3, Param: "page", ItemPath: ".right_part .title a"},
-		Guard:       Guard{ConfirmRuns: 3, MaxRemovedRatio: 0.8},
-		statePath:   filepath.Join("state", "opera.json"),
+	if len(targets) != 1 {
+		t.Fatalf("got %d targets", len(targets))
 	}
-	if len(targets) != 1 || !reflect.DeepEqual(targets[0], want) {
-		t.Errorf("got %+v\nwant %+v", targets, want)
+	got := targets[0]
+	if !got.Enabled || got.Name != "opera" || got.Format != FormatHTML || got.ItemPath != ".item" {
+		t.Errorf("basic fields = %+v", got)
+	}
+	if len(got.Fields.all) != 3 || len(got.Fields.tracked) != 2 || len(got.Fields.displayed) != 3 {
+		t.Errorf("field subsets = %d / %d / %d", len(got.Fields.all), len(got.Fields.tracked), len(got.Fields.displayed))
+	}
+	if got.Fields.all[1].Threshold == nil || got.Fields.all[1].Threshold.kind != thresholdAbsolute {
+		t.Errorf("threshold = %+v", got.Fields.all[1].Threshold)
+	}
+	if got.Headers["Cookie"] != "session=abc" || got.Pagination.Start != 1 || got.Pagination.MaxPages != 3 || got.Pagination.PageItemsPath != ".right_part .title a" {
+		t.Errorf("headers/pagination = %+v %+v", got.Headers, got.Pagination)
 	}
 }
 
 func TestParseTargetsErrors(t *testing.T) {
+	base := `"name":"a","endpoint":"https://e.com","format":"html","item_path":"x","fields":[{"name":"t","path":"."}]`
 	tests := []struct {
 		name    string
 		data    string
 		wantErr string
 	}{
-		{name: "unknown field", data: `[{"name":"a","endpoint":"https://e.com","track_path":"x","trak_path":"y"}]`, wantErr: "trak_path"},
-		{name: "bad format", data: `[{"name":"a","endpoint":"https://e.com","track_path":"x","format":"yaml"}]`, wantErr: "unknown format"},
+		{name: "unknown field", data: `[{` + base + `,"trak_path":"y"}]`, wantErr: "trak_path"},
+		{name: "obsolete track_path", data: `[{"name":"a","endpoint":"https://e.com","format":"html","track_path":"x","fields":[{"name":"t","path":"."}]}]`, wantErr: "track_path"},
+		{name: "obsolete track_fields", data: `[{` + base + `,"track_fields":["x"]}]`, wantErr: "track_fields"},
+		{name: "obsolete pagination.max", data: `[{` + base + `,"pagination":{"max":2}}]`, wantErr: "max"},
+		{name: "obsolete pagination.page_marker", data: `[{` + base + `,"pagination":{"max_pages":2,"page_marker":"x"}}]`, wantErr: "page_marker"},
+		{name: "obsolete pagination.item_path", data: `[{` + base + `,"pagination":{"max_pages":2,"item_path":"x"}}]`, wantErr: "item_path"},
+		{name: "auto format rejected", data: `[{"name":"a","endpoint":"https://e.com","format":"auto","item_path":"x","fields":[{"name":"t","path":"."}]}]`, wantErr: "unknown format"},
+		{name: "missing format rejected", data: `[{"name":"a","endpoint":"https://e.com","item_path":"x","fields":[{"name":"t","path":"."}]}]`, wantErr: "format is required"},
+		{name: "bad format", data: `[{"name":"a","endpoint":"https://e.com","format":"yaml","item_path":"x","fields":[{"name":"t","path":"."}]}]`, wantErr: "unknown format"},
 		{name: "not an array", data: `{"name":"a"}`, wantErr: "parse targets"},
 		{name: "empty", data: `[]`, wantErr: "no targets"},
-		{name: "undefined secret", data: `[{"name":"a","endpoint":"https://e.com","track_path":"x","headers":{"Cookie":"${NOPE}"}}]`, wantErr: "undefined secret NOPE"},
-		{name: "validation", data: `[{"name":"a","endpoint":"https://e.com"}]`, wantErr: "track_path"},
+		{name: "duplicate name", data: `[{` + base + `},{` + base + `}]`, wantErr: "duplicate name"},
+		{name: "undefined secret", data: `[{` + base + `,"headers":{"Cookie":"${NOPE}"}}]`, wantErr: "undefined secret NOPE"},
+		{name: "missing fields", data: `[{"name":"a","endpoint":"https://e.com","format":"html","item_path":"x"}]`, wantErr: "fields is required"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -71,13 +86,31 @@ func TestParseTargetsErrors(t *testing.T) {
 	}
 }
 
-func TestCommittedTargetsFileIsValid(t *testing.T) {
-	data, err := os.ReadFile(filepath.Join("..", "..", defaultTargetsFile))
+func TestCommittedTargetsAndStateFilesAreValid(t *testing.T) {
+	root := filepath.Join("..", "..")
+	data, err := os.ReadFile(filepath.Join(root, defaultTargetsFile))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := parseTargets(data, noSecrets); err != nil {
-		t.Errorf("committed %s: %v", defaultTargetsFile, err)
+	targets, err := parseTargets(data, noSecrets)
+	if err != nil {
+		t.Fatalf("committed %s: %v", defaultTargetsFile, err)
+	}
+	wantCounts := map[string]int{
+		"opera-december-concerts": 3,
+		"dynamo-tickets":          0,
+		"mini-kyiv":               17,
+	}
+	for i := range targets {
+		target := &targets[i]
+		items, err := newFileStore(filepath.Join(root, stateDir), target.Name).loadState()
+		if err != nil {
+			t.Errorf("%s state load failed: %v", target.Name, err)
+			continue
+		}
+		if want, ok := wantCounts[target.Name]; ok && len(items) != want {
+			t.Errorf("%s state count = %d, want %d", target.Name, len(items), want)
+		}
 	}
 }
 
@@ -90,7 +123,7 @@ func TestLoadTargetsMissingFileFails(t *testing.T) {
 
 func TestLoadTargetsResolvesSecrets(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "targets.json")
-	data := `[{"name":"a","endpoint":"https://e.com","track_path":"x","headers":{"Cookie":"${FROM_SECRETS}","X-Env":"${FROM_ENV}"}}]`
+	data := `[{"name":"a","endpoint":"https://e.com","format":"json","item_path":"x","fields":[{"name":"t","path":"."}],"headers":{"Cookie":"${FROM_SECRETS}","X-Env":"${FROM_ENV}"}}]`
 	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
 		t.Fatal(err)
 	}

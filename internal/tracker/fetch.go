@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -73,17 +72,11 @@ type document struct {
 }
 
 func fetchDocument(ctx context.Context, endpoint string, t *Target) (*document, error) {
-	body, contentType, err := executeFetch(ctx, endpoint, t.Headers)
+	body, err := executeFetch(ctx, endpoint, t.Headers)
 	if err != nil {
 		return nil, err
 	}
-	format := t.Format
-	if format == FormatAuto {
-		if format, err = detectFormat(contentType); err != nil {
-			return nil, err
-		}
-	}
-	doc, err := parseDocument(body, format)
+	doc, err := parseDocument(body, t.Format)
 	if err != nil {
 		return nil, err
 	}
@@ -118,27 +111,10 @@ func parseDocument(body []byte, format Format) (*document, error) {
 	}
 }
 
-// detectFormat maps the Content-Type header to a parser. Unknown types fail
-// instead of guessing, because a wrong parser silently extracts nothing.
-func detectFormat(contentType string) (Format, error) {
-	mediaType, _, err := mime.ParseMediaType(contentType)
-	if err == nil {
-		switch {
-		case mediaType == "text/html", mediaType == "application/xhtml+xml":
-			return FormatHTML, nil
-		case mediaType == "application/json", mediaType == "text/json", strings.HasSuffix(mediaType, "+json"):
-			return FormatJSON, nil
-		case mediaType == "application/xml", mediaType == "text/xml", strings.HasSuffix(mediaType, "+xml"):
-			return FormatXML, nil
-		}
-	}
-	return FormatAuto, fmt.Errorf(`unsupported content type %q, set "format" explicitly`, contentType)
-}
-
-func executeFetch(ctx context.Context, endpoint string, headers map[string]string) (body []byte, contentType string, err error) {
+func executeFetch(ctx context.Context, endpoint string, headers map[string]string) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, http.NoBody)
 	if err != nil {
-		return nil, "", fmt.Errorf("build request: %w", err)
+		return nil, fmt.Errorf("build request: %w", err)
 	}
 	for key, val := range browserHeaders {
 		req.Header.Set(key, val)
@@ -149,24 +125,24 @@ func executeFetch(ctx context.Context, endpoint string, headers map[string]strin
 
 	resp, err := httpClient.Do(req)
 	if err != nil {
-		return nil, "", fmt.Errorf("request: %w", err)
+		return nil, fmt.Errorf("request: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	body, err = io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBodyBytes+1))
 	if err != nil {
-		return nil, "", fmt.Errorf("read body: %w", err)
+		return nil, fmt.Errorf("read body: %w", err)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		if resp.Header.Get("Cf-Mitigated") == "challenge" {
-			return nil, "", fmt.Errorf("HTTP %d: %w", resp.StatusCode, errCloudflareChallenge)
+			return nil, fmt.Errorf("HTTP %d: %w", resp.StatusCode, errCloudflareChallenge)
 		}
-		return nil, "", fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateRunes(strings.TrimSpace(string(body)), maxErrorBodyRunes))
+		return nil, fmt.Errorf("HTTP %d: %s", resp.StatusCode, truncateRunes(strings.TrimSpace(string(body)), maxErrorBodyRunes))
 	}
 	// Fail instead of truncating: a cut document yields a partial set, which
 	// would be reported as removals.
 	if len(body) > maxBodyBytes {
-		return nil, "", fmt.Errorf("response body exceeds %d bytes", maxBodyBytes)
+		return nil, fmt.Errorf("response body exceeds %d bytes", maxBodyBytes)
 	}
-	return body, resp.Header.Get("Content-Type"), nil
+	return body, nil
 }

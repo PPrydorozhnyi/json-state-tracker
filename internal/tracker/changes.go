@@ -2,19 +2,20 @@ package tracker
 
 import (
 	"cmp"
-	"fmt"
 	"maps"
 	"slices"
-	"strings"
 )
 
-// emptyValue stands for an empty side of an edit, e.g. "17 000 $ → —".
-const emptyValue = "—"
+type fieldChange struct {
+	name, oldValue, newValue string
+}
 
-// changedItem is an item whose key stayed the same while its fields changed.
+// changedItem is an item whose key stayed the same while one or more tracked
+// fields crossed their comparison rule. Its embedded trackedItem holds live
+// caption and photo URL for the notification.
 type changedItem struct {
 	trackedItem
-	edits []string // "old → new", in track_fields order
+	edits []fieldChange // in configured field order
 }
 
 // changeSet is the difference between two scans, sorted by record.
@@ -27,114 +28,108 @@ func (c *changeSet) isEmpty() bool {
 	return len(c.added)+len(c.removed)+len(c.changed) == 0
 }
 
-func diffItems(oldItems, newItems map[string]trackedItem, trackFields []string) changeSet {
-	var c changeSet
+// scanDiff pairs the reportable changes with the exact state to persist if
+// delivery succeeds.
+type scanDiff struct {
+	nextState map[string]trackedItem
+	changes   changeSet
+}
+
+type scanComparison struct {
+	oldItems map[string]trackedItem
+	scan     scanResult
+}
+
+// compareScan runs one unified comparison pipeline for both full and partial
+// scans. Unchanged and threshold-suppressed fields retain their last accepted
+// value; accepted edits advance only their own baselines. Partial scans keep
+// unseen saved items instead of reporting them as removed.
+func compareScan(fields fieldSet, c scanComparison, confirmedEmptied []string) scanDiff {
+	oldItems, newItems := c.oldItems, c.scan.items
+	diff := scanDiff{nextState: make(map[string]trackedItem, max(len(oldItems), len(newItems)))}
+
 	for _, item := range sortedItems(newItems) {
 		old, isKnown := oldItems[item.key]
 		if !isKnown {
-			c.added = append(c.added, item)
+			diff.changes.added = append(diff.changes.added, item)
+			diff.nextState[item.key] = item
 			continue
 		}
-		if edits := diffFields(old.fields, item.fields, trackFields); len(edits) > 0 {
-			c.changed = append(c.changed, changedItem{trackedItem: item, edits: edits})
+		edits, nextFields := compareItemFields(fields, old.fields, item.fields, confirmedEmptied)
+		diff.nextState[item.key] = trackedItem{
+			key:    item.key,
+			fields: nextFields,
+		}
+		if len(edits) > 0 {
+			diff.changes.changed = append(diff.changes.changed, changedItem{trackedItem: item, edits: edits})
 		}
 	}
-	for _, item := range sortedItems(oldItems) {
-		if _, isPresent := newItems[item.key]; !isPresent {
-			c.removed = append(c.removed, item)
+
+	for _, item := range oldItems {
+		if _, isPresent := newItems[item.key]; isPresent {
+			continue
+		}
+		if c.scan.partialErr != nil {
+			diff.nextState[item.key] = item
+		} else {
+			item.value = cmp.Or(joinDisplay(fields.displayed, item.fields), item.key)
+			diff.changes.removed = append(diff.changes.removed, item)
 		}
 	}
-	return c
+	slices.SortFunc(diff.changes.removed, compareDisplay)
+	return diff
 }
 
-// diffFields skips fields missing from the saved item: they were added to
-// track_fields later, so there is no old value to compare with.
-func diffFields(oldFields, newFields map[string]string, trackFields []string) []string {
-	var edits []string
-	for _, path := range trackFields {
-		oldValue, isSaved := oldFields[path]
-		if newValue := newFields[path]; isSaved && oldValue != newValue {
-			edits = append(edits, cmp.Or(oldValue, emptyValue)+" → "+cmp.Or(newValue, emptyValue))
+// compareItemFields decides each field independently: tracked edits that pass
+// their threshold advance their baseline and emit an edit; unchanged or
+// suppressed fields keep the saved value. Display-only fields refresh only
+// when the item has an accepted edit, is newly configured, or was confirmed
+// empty by the guard, avoiding state churn on display-only noise.
+func compareItemFields(fields fieldSet, oldFields, newFields map[string]string, confirmedEmptied []string) (edits []fieldChange, nextFields map[string]string) {
+	nextFields = make(map[string]string, len(fields.all))
+	for _, f := range fields.tracked {
+		oldVal, isSaved := oldFields[f.Name]
+		newVal := newFields[f.Name]
+		if !isSaved {
+			nextFields[f.Name] = newVal
+			continue
+		}
+		if f.Threshold.isSignificant(oldVal, newVal) {
+			edits = append(edits, fieldChange{name: f.Name, oldValue: oldVal, newValue: newVal})
+			nextFields[f.Name] = newVal
+		} else {
+			nextFields[f.Name] = oldVal
 		}
 	}
-	return edits
+
+	hasAcceptedEdit := len(edits) > 0
+	for _, f := range fields.all {
+		if f.isTracked() {
+			continue
+		}
+		oldVal, isSaved := oldFields[f.Name]
+		newVal := newFields[f.Name]
+		if !isSaved || hasAcceptedEdit || (slices.Contains(confirmedEmptied, f.Name) && newVal == "") {
+			nextFields[f.Name] = newVal
+		} else {
+			nextFields[f.Name] = oldVal
+		}
+	}
+	return edits, nextFields
 }
 
 func sortedItems(items map[string]trackedItem) []trackedItem {
-	return slices.SortedFunc(maps.Values(items), func(a, b trackedItem) int {
-		return cmp.Or(cmp.Compare(a.value, b.value), cmp.Compare(a.key, b.key))
-	})
+	return slices.SortedFunc(maps.Values(items), compareDisplay)
 }
 
-// isSameState reports whether saving b over a would change nothing. It also
-// notices fields added to or dropped from track_fields, which are no change to
-// report.
+func compareDisplay(a, b trackedItem) int {
+	return cmp.Or(cmp.Compare(a.value, b.value), cmp.Compare(a.key, b.key))
+}
+
+// isSameState reports whether saving b over a would change nothing. It notices
+// fields added to or dropped from config, which save silently with no alert.
 func isSameState(a, b map[string]trackedItem) bool {
 	return maps.EqualFunc(a, b, func(x, y trackedItem) bool {
 		return maps.Equal(x.fields, y.fields)
 	})
-}
-
-// changeMessages builds one photo message per added or changed item that has an
-// image, and returns the other changes for the caller's text message.
-func changeMessages(t *Target, c *changeSet) (photos []message, rest changeSet) {
-	photos, rest.added = photoMessages(t, "Added", c.added)
-	rest.removed = c.removed
-	for _, item := range c.changed {
-		if item.imageURL == "" {
-			rest.changed = append(rest.changed, item)
-			continue
-		}
-		photos = append(photos, message{
-			text:     fmt.Sprintf("[%s] Changed:\n%s\n\n%s", t.Name, strings.Join(item.edits, "\n"), item.value),
-			photoURL: item.imageURL,
-		})
-	}
-	return photos, rest
-}
-
-// photoMessages builds one photo message per item that has an image, and
-// returns the items without one.
-func photoMessages(t *Target, heading string, items []trackedItem) (photos []message, rest []trackedItem) {
-	for _, item := range items {
-		if item.imageURL == "" {
-			rest = append(rest, item)
-			continue
-		}
-		photos = append(photos, message{
-			text:     fmt.Sprintf("[%s] %s:\n%s", t.Name, heading, item.value),
-			photoURL: item.imageURL,
-		})
-	}
-	return photos, rest
-}
-
-func formatChanges(t *Target, c *changeSet) string {
-	var buf strings.Builder
-	fmt.Fprintf(&buf, "[%s] State changed: %s\n", t.Name, t.Endpoint)
-	writeSection(&buf, "Added", c.added)
-	if len(c.changed) > 0 {
-		fmt.Fprintf(&buf, "\nChanged (%d):\n", len(c.changed))
-		for i, item := range c.changed {
-			if i > 0 {
-				buf.WriteString("\n")
-			}
-			for _, edit := range item.edits {
-				fmt.Fprintf(&buf, "  %s\n", edit)
-			}
-			fmt.Fprintf(&buf, "  %s\n", item.value)
-		}
-	}
-	writeSection(&buf, "Removed", c.removed)
-	return buf.String()
-}
-
-func writeSection(buf *strings.Builder, heading string, items []trackedItem) {
-	if len(items) == 0 {
-		return
-	}
-	fmt.Fprintf(buf, "\n%s (%d):\n", heading, len(items))
-	for _, item := range items {
-		fmt.Fprintf(buf, "  %s\n", item.value)
-	}
 }

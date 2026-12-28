@@ -24,16 +24,16 @@ func newScanResult() scanResult {
 	return scanResult{items: map[string]trackedItem{}}
 }
 
-// addPage merges the items of one page. Different records sharing a key are an
-// error, since one would silently hide the other. Between pages they are not:
-// an item may be edited or move to the next page during the scan.
-func (r *scanResult) addPage(items []trackedItem) error {
-	page := make(map[string]string, len(items))
+// addPage merges the items of one page. Two items on the same page sharing a
+// key with different tracked values are an error, since one would silently hide
+// the other. Between pages they are not: an item may move or change during scan.
+func (r *scanResult) addPage(items []trackedItem, tracked []Field) error {
+	page := make(map[string]trackedItem, len(items))
 	for _, item := range items {
-		if other, ok := page[item.key]; ok && other != item.value {
-			return fmt.Errorf("item_key %q is shared by %q and %q, add another part to item_key", item.key, other, item.value)
+		if other, ok := page[item.key]; ok && !sameTrackedFields(other.fields, item.fields, tracked) {
+			return fmt.Errorf("item_key %q is shared by %q and %q, add another part to item_key", item.key, other.value, item.value)
 		}
-		page[item.key] = item.value
+		page[item.key] = item
 		if item.imageURL == "" {
 			item.imageURL = r.items[item.key].imageURL
 		}
@@ -42,14 +42,22 @@ func (r *scanResult) addPage(items []trackedItem) error {
 	return nil
 }
 
+func sameTrackedFields(a, b map[string]string, tracked []Field) bool {
+	for _, f := range tracked {
+		if a[f.Name] != b[f.Name] {
+			return false
+		}
+	}
+	return true
+}
+
 // addDocument extracts and merges the items of one fetched page.
 func (r *scanResult) addDocument(doc *document, t *Target) (matches int, err error) {
-	q := t.query()
-	items, err := doc.extractItems(&q)
+	items, err := doc.extractItems(t)
 	if err != nil {
 		return 0, err
 	}
-	return len(items), r.addPage(items)
+	return len(items), r.addPage(items, t.Fields.tracked)
 }
 
 func scanTarget(ctx context.Context, t *Target) (scanResult, error) {
@@ -67,21 +75,22 @@ func scanTarget(ctx context.Context, t *Target) (scanResult, error) {
 	return result, nil
 }
 
-// fetchAllPages walks pages 0..Max-1 sequentially and merges track_path
-// matches from every page. The end of pagination is decided by item_path
-// (unfiltered items), because track_path may filter out everything on a page
-// that is not the last one.
+// fetchAllPages walks MaxPages pages starting at Start sequentially and merges
+// item_path matches from every page. End of pagination is decided by
+// page_items_path (unfiltered items), because item_path may filter out everything
+// on a page that is not the last one.
 func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 	p := t.Pagination
 	merged := newScanResult()
-	var prevItems []string
+	var prevMarkers []string
 
-	for page := range p.Max {
-		if page > 0 {
+	for offset := range p.MaxPages {
+		if offset > 0 {
 			if err := sleepContext(ctx, pageDelay); err != nil {
 				return scanResult{}, err
 			}
 		}
+		page := p.Start + offset
 		pageURL, err := withPage(t.Endpoint, p.Param, page)
 		if err != nil {
 			return scanResult{}, err
@@ -89,8 +98,8 @@ func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 
 		doc, err := fetchDocument(ctx, pageURL, t)
 		if err != nil {
-			// Cancellation is not a page failure: report it, don't save a partial set.
-			if page == 0 || ctx.Err() != nil {
+			// Cancellation or first-request failure must not produce a partial scan.
+			if offset == 0 || ctx.Err() != nil {
 				return scanResult{}, err
 			}
 			t.logf("page %d: fetch failed, stopping pagination: %v", page, err)
@@ -98,35 +107,29 @@ func fetchAllPages(ctx context.Context, t *Target) (scanResult, error) {
 			return merged, nil
 		}
 
-		items, err := doc.extract(p.ItemPath)
+		markers, err := doc.extract(p.PageItemsPath)
 		if err != nil {
 			return scanResult{}, err
 		}
-		if len(items) == 0 {
+		if len(markers) == 0 {
 			t.logf("page %d: no items, end of pagination", page)
 			break
 		}
-		if slices.Equal(items, prevItems) {
-			// Sites numbered from 1 often serve page 1 for page=0 as well, so a
-			// repeat at page 1 is skipped rather than taken as the end.
-			if page == 1 {
-				t.logf("page 1: same items as page 0, assuming pages start at 1")
-				continue
-			}
+		if slices.Equal(markers, prevMarkers) {
 			// Sites often serve the last page again for out-of-range numbers.
 			t.logf("page %d: same items as previous page, end of pagination", page)
 			break
 		}
-		prevItems = items
+		prevMarkers = markers
 
 		matches, err := merged.addDocument(doc, t)
 		if err != nil {
 			return scanResult{}, err
 		}
-		t.logf("page %d: %d items, %d matches", page, len(items), matches)
+		t.logf("page %d: %d items, %d matches", page, len(markers), matches)
 
-		if page == p.Max-1 {
-			t.logf("page %d: pagination.max=%d reached, stopping pagination", page, p.Max)
+		if offset == p.MaxPages-1 {
+			t.logf("page %d: pagination.max_pages=%d reached, stopping pagination", page, p.MaxPages)
 		}
 	}
 	return merged, nil

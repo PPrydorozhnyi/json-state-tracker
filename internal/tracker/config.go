@@ -52,34 +52,60 @@ func loadTargets() ([]Target, error) {
 }
 
 func parseTargets(data []byte, lookupSecret func(string) (string, bool)) ([]Target, error) {
-	var targets []Target
-	if err := json.Unmarshal(data, &targets, json.RejectUnknownMembers(true)); err != nil {
+	var configs []targetConfig
+	if err := json.Unmarshal(data, &configs, json.RejectUnknownMembers(true)); err != nil {
 		return nil, fmt.Errorf("parse targets: %w", err)
 	}
+	if len(configs) == 0 {
+		return nil, errors.New("no targets configured")
+	}
+
+	targets := make([]Target, 0, len(configs))
+	seen := make(map[string]bool, len(configs))
 	var errs []error
-	for i := range targets {
-		t := &targets[i]
-		t.applyDefaults()
-		t.statePath = filepath.Join(stateDir, t.Name+".json")
-		if !t.isEnabled() {
-			continue // a secret deleted together with its target must not fail the run
+	for i := range configs {
+		cfg := &configs[i]
+		if seen[cfg.Name] && cfg.Name != "" {
+			errs = append(errs, fmt.Errorf("target %d: duplicate name %q", i, cfg.Name))
 		}
-		for key, val := range t.Headers {
-			expanded, err := expandPlaceholders(val, lookupSecret)
-			if err != nil {
-				errs = append(errs, fmt.Errorf("target %d (%s): header %s: %w", i, t.Name, key, err))
+		seen[cfg.Name] = true
+
+		target, err := buildTarget(cfg)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("target %d (%s): %w", i, cfg.Name, err))
+			continue
+		}
+		if target.Enabled {
+			expanded, secretErrs := expandHeaderSecrets(i, target.Name, target.Headers, lookupSecret)
+			if len(secretErrs) > 0 {
+				errs = append(errs, secretErrs...)
 				continue
 			}
-			t.Headers[key] = expanded
+			target.Headers = expanded
 		}
+		targets = append(targets, target)
 	}
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
-	if err := validateTargets(targets); err != nil {
-		return nil, err
-	}
 	return targets, nil
+}
+
+func expandHeaderSecrets(index int, targetName string, headers map[string]string, lookupSecret func(string) (string, bool)) (map[string]string, []error) {
+	if len(headers) == 0 {
+		return nil, nil
+	}
+	expanded := make(map[string]string, len(headers))
+	var errs []error
+	for key, val := range headers {
+		resolved, err := expandPlaceholders(val, lookupSecret)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("target %d (%s): header %s: %w", index, targetName, key, err))
+			continue
+		}
+		expanded[key] = resolved
+	}
+	return expanded, errs
 }
 
 // parseSecrets reads TARGET_SECRETS, a flat JSON object of secret values.

@@ -1,3 +1,20 @@
-[
-  "XL"
-]
+{
+  "19/12 | 15:00 | Новорічно-Різдвяний концерт | https://widget.mticket.com.ua/uk/widget354site1003/widget/event/100189705": {
+    "date": "19/12",
+    "link": "https://widget.mticket.com.ua/uk/widget354site1003/widget/event/100189705",
+    "time": "15:00",
+    "title": "Новорічно-Різдвяний концерт"
+  },
+  "20/12 | 17:00 | Новорічно-Різдвяний концерт | https://widget.mticket.com.ua/uk/widget354site1003/widget/event/100189706": {
+    "date": "20/12",
+    "link": "https://widget.mticket.com.ua/uk/widget354site1003/widget/event/100189706",
+    "time": "17:00",
+    "title": "Новорічно-Різдвяний концерт"
+  },
+  "26/12 | 17:00 | Новорічно-Різдвяний концерт | https://widget.mticket.com.ua/uk/widget354site1003/widget/event/100189838": {
+    "date": "26/12",
+    "link": "https://widget.mticket.com.ua/uk/widget354site1003/widget/event/100189838",
+    "time": "17:00",
+    "title": "Новорічно-Різдвяний концерт"
+  }
+}

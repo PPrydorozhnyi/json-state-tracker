@@ -4,8 +4,17 @@
     "enabled": false,
     "endpoint": "https://opera.com.ua/afisha?month=01-12-2026",
     "format": "html",
-    "track_path": ".item:has(.bay a):has(.title a:matches((?i)концерт))",
-    "track_fields": [".date", ".row_date b:first-of-type", ".title a", ".bay a@href"],
-    "pagination": { "max": 3, "item_path": ".right_part .title a" }
-  }
+    "item_path": ".item:has(.bay a):has(.title a:matches((?i)концерт))",
+    "fields": [
+      { "name": "date", "path": ".date" },
+      { "name": "time", "path": ".row_date b:first-of-type" },
+      { "name": "title", "path": ".title a" },
+      { "name": "link", "path": ".bay a@href" }
+    ],
+    "pagination": {
+      "start": 0,
+      "max_pages": 6,
+      "page_items_path": ".right_part .title a"
+    }
+    }
 ]

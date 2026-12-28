@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -58,17 +59,15 @@ func TestWithPage(t *testing.T) {
 			}
 		})
 	}
-
 	if _, err := withPage("://bad", "page", 0); err == nil {
 		t.Error("bad URL: expected error")
 	}
 }
 
-func paginatedTarget(t *testing.T, endpoint, trackPath string, maxPages int) *Target {
+func paginatedTarget(t *testing.T, endpoint, itemPath string, start, maxPages int) *Target {
 	t.Helper()
-	target := newTestTarget(t, endpoint, trackPath)
-	target.Pagination = &Pagination{Max: maxPages, ItemPath: titlePath}
-	target.applyDefaults()
+	target := newTestTarget(t, FormatHTML, endpoint, itemPath)
+	target.Pagination = &Pagination{Start: start, MaxPages: maxPages, Param: defaultPageParam, PageItemsPath: titlePath}
 	return target
 }
 
@@ -82,9 +81,10 @@ func TestFetchAllPages(t *testing.T) {
 	tests := []struct {
 		pages        map[int][]eventCard // missing page = empty page
 		name         string
-		trackPath    string
+		itemPath     string
 		failingPages []int
 		want         []string
+		start        int
 		maxPages     int
 		wantRequests int32
 		wantPartial  bool
@@ -93,67 +93,70 @@ func TestFetchAllPages(t *testing.T) {
 		{
 			name:         "stops on empty page",
 			pages:        map[int][]eventCard{0: {opera("A"), opera("B")}, 1: {opera("C")}},
-			trackPath:    titlePath,
+			itemPath:     titlePath,
 			maxPages:     20,
 			want:         []string{"A", "B", "C"},
 			wantRequests: 3,
 		},
 		{
-			name:         "stops on page identical to previous",
-			pages:        map[int][]eventCard{0: {opera("A")}, 1: {opera("B")}, 2: {opera("B")}, 3: {opera("never")}},
-			trackPath:    titlePath,
-			maxPages:     20,
-			want:         []string{"A", "B"},
-			wantRequests: 3,
-		},
-		{
-			name:         "repeat at page 1 is a 1-based alias, not the end",
-			pages:        map[int][]eventCard{0: {opera("A")}, 1: {opera("A")}, 2: {opera("B")}, 3: {opera("B")}, 4: {opera("never")}},
-			trackPath:    titlePath,
-			maxPages:     20,
-			want:         []string{"A", "B"},
-			wantRequests: 4,
-		},
-		{
-			name:         "single repeated page stops at page 2",
-			pages:        map[int][]eventCard{0: {opera("A")}, 1: {opera("A")}, 2: {opera("A")}, 3: {opera("never")}},
-			trackPath:    titlePath,
+			name:         "stops on consecutive repeat immediately even at page 1",
+			pages:        map[int][]eventCard{0: {opera("A")}, 1: {opera("A")}, 2: {opera("never")}},
+			itemPath:     titlePath,
 			maxPages:     20,
 			want:         []string{"A"},
-			wantRequests: 3,
+			wantRequests: 2,
 		},
 		{
-			name:         "page without matches does not stop pagination",
-			pages:        map[int][]eventCard{0: {opera("Кармен")}, 1: {opera("Gala концерт")}},
-			trackPath:    titlePath + ":matches((?i)концерт)",
-			maxPages:     20,
-			want:         []string{"Gala концерт"},
-			wantRequests: 3,
-		},
-		{
-			name:         "stops at pagination.max",
-			pages:        map[int][]eventCard{0: {opera("A")}, 1: {opera("B")}, 2: {opera("C")}},
-			trackPath:    titlePath,
+			name:         "start 1 fetches pages 1 and 2 only",
+			pages:        map[int][]eventCard{0: {opera("skip")}, 1: {opera("A")}, 2: {opera("B")}, 3: {opera("never")}},
+			itemPath:     titlePath,
+			start:        1,
 			maxPages:     2,
 			want:         []string{"A", "B"},
 			wantRequests: 2,
 		},
 		{
-			name:         "error on first page",
+			name:         "page without matches does not stop pagination",
+			pages:        map[int][]eventCard{0: {opera("Кармен")}, 1: {opera("Gala концерт")}},
+			itemPath:     titlePath + ":matches((?i)концерт)",
+			maxPages:     20,
+			want:         []string{"Gala концерт"},
+			wantRequests: 3,
+		},
+		{
+			name:         "stops at pagination.max_pages",
+			pages:        map[int][]eventCard{0: {opera("A")}, 1: {opera("B")}, 2: {opera("C")}},
+			itemPath:     titlePath,
+			maxPages:     2,
+			want:         []string{"A", "B"},
+			wantRequests: 2,
+		},
+		{
+			name:         "error on first page at start 0 fails target",
 			failingPages: []int{0},
-			trackPath:    titlePath,
+			itemPath:     titlePath,
 			maxPages:     20,
 			wantRequests: 1,
 			wantErr:      true,
 		},
 		{
-			name:         "error on later page is partial",
-			pages:        map[int][]eventCard{0: {opera("A")}, 1: {opera("B")}, 3: {opera("never")}},
+			name:         "error on first page at start 1 fails target (not partial)",
+			failingPages: []int{1},
+			itemPath:     titlePath,
+			start:        1,
+			maxPages:     5,
+			wantRequests: 1,
+			wantErr:      true,
+		},
+		{
+			name:         "error on later page at start 1 is partial",
+			pages:        map[int][]eventCard{1: {opera("A")}, 3: {opera("never")}},
 			failingPages: []int{2},
-			trackPath:    titlePath,
-			maxPages:     20,
-			want:         []string{"A", "B"},
-			wantRequests: 3,
+			itemPath:     titlePath,
+			start:        1,
+			maxPages:     5,
+			want:         []string{"A"},
+			wantRequests: 2,
 			wantPartial:  true,
 		},
 	}
@@ -165,7 +168,7 @@ func TestFetchAllPages(t *testing.T) {
 				}
 				return operaPage(tt.pages[page]...), true
 			})
-			target := paginatedTarget(t, srv.URL+"/afisha?month=01-12-2026", tt.trackPath, tt.maxPages)
+			target := paginatedTarget(t, srv.URL+"/afisha?month=01-12-2026", tt.itemPath, tt.start, tt.maxPages)
 
 			got, err := fetchAllPages(t.Context(), target)
 
@@ -196,8 +199,12 @@ func TestFetchAllPagesWithFields(t *testing.T) {
 	srv, _ := pagedServer(t, func(page int) (string, bool) {
 		return operaPage(pages[page]...), true
 	})
-	target := paginatedTarget(t, srv.URL, ".item:has(.bay a):has(.title a:matches((?i)концерт))", 20)
-	target.TrackFields = []string{".date", ".row_date b:first-of-type", ".title a"}
+	target := paginatedTarget(t, srv.URL, ".item:has(.bay a):has(.title a:matches((?i)концерт))", 0, 20)
+	setTargetFields(target,
+		Field{Name: "date", Path: ".date"},
+		Field{Name: "time", Path: ".row_date b:first-of-type"},
+		Field{Name: "title", Path: ".title a"},
+	)
 
 	got, err := fetchAllPages(t.Context(), target)
 	if err != nil || got.partialErr != nil {
@@ -221,7 +228,7 @@ func TestFetchAllPagesCancelledDuringDelayIsNotPartial(t *testing.T) {
 	srv, _ := pagedServer(t, func(int) (string, bool) {
 		return operaPage(eventCard{title: "A"}), true
 	})
-	target := paginatedTarget(t, srv.URL, titlePath, 5)
+	target := paginatedTarget(t, srv.URL, titlePath, 0, 5)
 
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
@@ -235,36 +242,55 @@ func TestFetchAllPagesCancelledDuringDelayIsNotPartial(t *testing.T) {
 	}
 }
 
-func TestScanTargetSinglePage(t *testing.T) {
+func TestScanTargetSinglePageAndHeaders(t *testing.T) {
 	body := &atomic.Pointer[string]{}
 	page := operaPage(decemberCards...)
 	body.Store(&page)
 	srv := staticServer(t, "text/html", body)
 
-	got, err := scanTarget(t.Context(), newTestTarget(t, srv.URL, titlePath))
+	got, err := scanTarget(t.Context(), newTestTarget(t, FormatHTML, srv.URL, titlePath))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, isFound := got.items["Новорічно-Різдвяний концерт"]; len(got.items) != 4 || !isFound {
 		t.Errorf("got %v, want 4 unique titles", got.items)
 	}
-}
 
-func TestScanTargetSendsConfiguredHeaders(t *testing.T) {
 	var cookie string
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	hdrSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		cookie = r.Header.Get("Cookie")
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"items":["a"]}`))
 	}))
-	t.Cleanup(srv.Close)
+	t.Cleanup(hdrSrv.Close)
 
-	target := newTestTarget(t, srv.URL, "items")
+	target := newTestTarget(t, FormatJSON, hdrSrv.URL, "items")
 	target.Headers = map[string]string{"Cookie": "session=abc"}
 	if _, err := scanTarget(t.Context(), target); err != nil {
 		t.Fatal(err)
 	}
 	if cookie != "session=abc" {
 		t.Errorf("Cookie = %q", cookie)
+	}
+}
+
+func TestAddPageChecksTrackedDataNotCaption(t *testing.T) {
+	tracked := []Field{{Name: "title", Path: "b", Mode: FieldModeBoth}, {Name: "hidden", Path: "u", Mode: FieldModeTrackOnly}}
+	first := trackedItem{key: "7", value: "Same", fields: map[string]string{"title": "Same", "hidden": "1", "link": "/a"}}
+	diffTracked := trackedItem{key: "7", value: "Same", fields: map[string]string{"title": "Same", "hidden": "2", "link": "/a"}}
+	diffDisplayOnly := trackedItem{key: "7", value: "Same", fields: map[string]string{"title": "Same", "hidden": "1", "link": "/b"}}
+
+	r := newScanResult()
+	if err := r.addPage([]trackedItem{first, diffTracked}, tracked); err == nil || !strings.Contains(err.Error(), "shared by") {
+		t.Errorf("different tracked values with same caption: err = %v", err)
+	}
+	r = newScanResult()
+	if err := r.addPage([]trackedItem{first, diffDisplayOnly}, tracked); err != nil {
+		t.Errorf("same tracked values differing only in display_only: %v", err)
+	}
+	if err := r.addPage([]trackedItem{diffTracked}, tracked); err != nil {
+		t.Errorf("edited between pages: %v", err)
+	}
+	if got := slices.Collect(maps.Values(r.items)); len(got) != 1 || got[0].fields["hidden"] != "2" {
+		t.Errorf("items = %v, want later record", got)
 	}
 }

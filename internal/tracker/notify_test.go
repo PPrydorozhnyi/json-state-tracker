@@ -21,18 +21,20 @@ func TestTruncateRunes(t *testing.T) {
 	}
 }
 
-func TestDiffItems(t *testing.T) {
+func TestCompareScan(t *testing.T) {
+	target := &Target{}
+	setTargetFields(target, dotField)
 	oldItems, newItems := itemsOf("a", "b", "c"), itemsOf("b", "d", "c", "e")
 
-	c := diffItems(oldItems, newItems, nil)
-	if want := []string{"d", "e"}; !slices.Equal(valuesOf(c.added), want) {
-		t.Errorf("added = %v, want %q", c.added, want)
+	diff := compareScan(target.Fields, scanComparison{oldItems: oldItems, scan: scanResult{items: newItems}}, nil)
+	if want := []string{"d", "e"}; !slices.Equal(valuesOf(diff.changes.added), want) {
+		t.Errorf("added = %v, want %q", diff.changes.added, want)
 	}
-	if want := []string{"a"}; !slices.Equal(valuesOf(c.removed), want) {
-		t.Errorf("removed = %v, want %q", c.removed, want)
+	if want := []string{"a"}; !slices.Equal(valuesOf(diff.changes.removed), want) {
+		t.Errorf("removed = %v, want %q", diff.changes.removed, want)
 	}
-	if c = diffItems(oldItems, oldItems, nil); !c.isEmpty() {
-		t.Errorf("no change: got %+v", c)
+	if diff = compareScan(target.Fields, scanComparison{oldItems: oldItems, scan: scanResult{items: oldItems}}, nil); !diff.changes.isEmpty() {
+		t.Errorf("no change: got %+v", diff.changes)
 	}
 }
 
@@ -42,8 +44,8 @@ func TestFormatChanges(t *testing.T) {
 		added:   []trackedItem{{value: "new"}},
 		removed: []trackedItem{{value: "gone"}},
 		changed: []changedItem{
-			{value: "x | 2", edits: []string{"1 → 2"}},
-			{value: "y | 4 | k", edits: []string{"3 → 4", "— → k"}},
+			{value: "x | 2", edits: []fieldChange{{oldValue: "1", newValue: "2"}}},
+			{value: "y | 4 | k", edits: []fieldChange{{oldValue: "3", newValue: "4"}, {newValue: "k"}}},
 		},
 	})
 	want := `[opera] State changed: https://example.com

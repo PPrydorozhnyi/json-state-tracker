@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -110,22 +109,51 @@ func disableMessageDelay(t *testing.T) {
 	t.Cleanup(func() { messageDelay = saved })
 }
 
-func extractValues(doc *document, path string, fields []string) ([]string, error) {
-	items, err := doc.extractItems(&itemQuery{path: path, fields: fields})
+func disablePageDelay(t *testing.T) {
+	t.Helper()
+	saved := pageDelay
+	pageDelay = 0
+	t.Cleanup(func() { pageDelay = saved })
+}
+
+// dotField is the common single-value field reading the matched item itself.
+var dotField = Field{Name: "value", Path: ".", Mode: FieldModeBoth}
+
+func setTargetFields(t *Target, fields ...Field) {
+	t.Fields = fieldSet{}
+	for _, field := range fields {
+		if field.Mode == "" {
+			field.Mode = FieldModeBoth
+		}
+		t.Fields.add(field)
+	}
+}
+
+func fieldsFromPaths(paths ...string) []Field {
+	if len(paths) == 0 {
+		return []Field{dotField}
+	}
+	fields := make([]Field, len(paths))
+	for i, path := range paths {
+		fields[i] = Field{Name: fmt.Sprintf("f%d", i), Path: path, Mode: FieldModeBoth}
+	}
+	return fields
+}
+
+func extractValues(doc *document, itemPath string, paths []string) ([]string, error) {
+	target := &Target{ItemPath: itemPath}
+	setTargetFields(target, fieldsFromPaths(paths...)...)
+	items, err := doc.extractItems(target)
 	if err != nil {
 		return nil, err
 	}
-	values := make([]string, 0, len(items))
-	for _, item := range items {
-		values = append(values, item.value)
-	}
-	return values, nil
+	return valuesOf(items), nil
 }
 
 func itemsOf(values ...string) map[string]trackedItem {
 	items := make(map[string]trackedItem, len(values))
 	for _, v := range values {
-		items[v] = trackedItem{key: v, value: v}
+		items[v] = trackedItem{key: v, value: v, fields: map[string]string{"value": v}}
 	}
 	return items
 }
@@ -138,37 +166,35 @@ func valuesOf(items []trackedItem) []string {
 	return values
 }
 
-func extractHTML(doc *goquery.Document, path string, fields []string) []string {
-	values, _ := extractValues(&document{html: doc}, path, fields) // only XPath can fail
+func extractHTML(doc *goquery.Document, itemPath string, paths []string) []string {
+	values, _ := extractValues(&document{html: doc}, itemPath, paths) // only XPath can fail
 	return values
 }
 
-func extractXML(doc *xmlquery.Node, path string, fields []string) ([]string, error) {
-	return extractValues(&document{xml: doc}, path, fields)
+func extractXML(doc *xmlquery.Node, itemPath string, paths []string) ([]string, error) {
+	return extractValues(&document{xml: doc}, itemPath, paths)
 }
 
-func extractJSON(data []byte, path string) []string {
-	values, _ := (&document{json: data}).extract(path) // only XPath can fail
+func extractJSON(data []byte, itemPath string, paths []string) []string {
+	values, _ := extractValues(&document{json: data}, itemPath, paths)
 	return values
-}
-
-func disablePageDelay(t *testing.T) {
-	t.Helper()
-	saved := pageDelay
-	pageDelay = 0
-	t.Cleanup(func() { pageDelay = saved })
 }
 
 // newTestTarget returns a defaulted target whose state lives in a temp dir.
-func newTestTarget(t *testing.T, endpoint, trackPath string) *Target {
+func newTestTarget(t *testing.T, format Format, endpoint, itemPath string, fields ...Field) *Target {
 	t.Helper()
-	target := &Target{
-		Name:      "test",
-		Endpoint:  endpoint,
-		TrackPath: trackPath,
-		statePath: filepath.Join(t.TempDir(), "state", "test.json"),
+	if len(fields) == 0 {
+		fields = []Field{dotField}
 	}
-	target.applyDefaults()
+	target := &Target{
+		Name:     "test",
+		Enabled:  true,
+		Endpoint: endpoint,
+		Format:   format,
+		ItemPath: itemPath,
+		Guard:    Guard{ConfirmRuns: defaultConfirmRuns},
+	}
+	setTargetFields(target, fields...)
 	return target
 }
 

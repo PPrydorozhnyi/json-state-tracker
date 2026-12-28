@@ -13,17 +13,16 @@ func TestExecuteFetchSendsBrowserHeadersWithOverrides(t *testing.T) {
 	var got http.Header
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		got = r.Header.Clone()
-		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{}`))
 	}))
 	t.Cleanup(srv.Close)
 
-	body, contentType, err := executeFetch(t.Context(), srv.URL, map[string]string{"User-Agent": "test-agent"})
+	body, err := executeFetch(t.Context(), srv.URL, map[string]string{"User-Agent": "test-agent"})
 	if err != nil {
 		t.Fatalf("unexpected error %v", err)
 	}
-	if string(body) != "{}" || contentType != "application/json" {
-		t.Errorf("got body %q, content type %q", body, contentType)
+	if string(body) != "{}" {
+		t.Errorf("got body %q", body)
 	}
 	if ua := got.Get("User-Agent"); ua != "test-agent" {
 		t.Errorf("User-Agent = %q, want target override", ua)
@@ -43,7 +42,7 @@ func TestExecuteFetchTruncatesErrorBody(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	_, _, err := executeFetch(t.Context(), srv.URL, nil)
+	_, err := executeFetch(t.Context(), srv.URL, nil)
 	if err == nil {
 		t.Fatal("expected error for HTTP 500")
 	}
@@ -63,7 +62,7 @@ func TestExecuteFetchDetectsCloudflareChallenge(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	_, _, err := executeFetch(t.Context(), srv.URL, nil)
+	_, err := executeFetch(t.Context(), srv.URL, nil)
 	if !errors.Is(err, errCloudflareChallenge) {
 		t.Errorf("err = %v, want errCloudflareChallenge", err)
 	}
@@ -71,58 +70,30 @@ func TestExecuteFetchDetectsCloudflareChallenge(t *testing.T) {
 
 func TestExecuteFetchRejectsOversizedBody(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.Header().Set("Content-Type", "text/html")
 		_, _ = w.Write([]byte(strings.Repeat("x", maxBodyBytes+1)))
 	}))
 	t.Cleanup(srv.Close)
 
-	if _, _, err := executeFetch(t.Context(), srv.URL, nil); err == nil || !strings.Contains(err.Error(), "exceeds") {
+	if _, err := executeFetch(t.Context(), srv.URL, nil); err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Errorf("err = %v, want body size error", err)
 	}
 }
 
-func TestDetectFormat(t *testing.T) {
-	tests := map[string]Format{
-		"text/html; charset=utf-8":        FormatHTML,
-		"application/xhtml+xml":           FormatHTML,
-		"application/json":                FormatJSON,
-		"application/ld+json":             FormatJSON,
-		"text/json":                       FormatJSON,
-		"application/xml":                 FormatXML,
-		"text/xml; charset=windows-1251":  FormatXML,
-		"application/rss+xml":             FormatXML,
-		"application/atom+xml; charset=x": FormatXML,
-	}
-	for contentType, want := range tests {
-		if got, err := detectFormat(contentType); err != nil || got != want {
-			t.Errorf("detectFormat(%q) = (%q, %v), want %q", contentType, got, err, want)
-		}
-	}
-	for _, contentType := range []string{"", "text/plain", "application/octet-stream", "not a type"} {
-		if _, err := detectFormat(contentType); err == nil {
-			t.Errorf("detectFormat(%q): expected error", contentType)
-		}
-	}
-}
-
-func TestFetchDocumentFormats(t *testing.T) {
+func TestFetchDocumentUsesExplicitFormatRegardlessOfHeader(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
-		case "/html":
-			w.Header().Set("Content-Type", "text/html; charset=utf-8")
-			_, _ = w.Write([]byte(`<a class="t">Кармен</a>`))
-		case "/xml":
-			w.Header().Set("Content-Type", "application/rss+xml")
-			_, _ = w.Write([]byte(rssFeed))
-		case "/plain-json":
+		case "/html-as-plain":
 			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write([]byte(`<a class="t">Кармен</a>`))
+		case "/xml-no-header":
+			w.Header()["Content-Type"] = nil
+			_, _ = w.Write([]byte(rssFeed))
+		case "/json-misleading":
+			w.Header().Set("Content-Type", "text/html")
 			_, _ = w.Write([]byte(`{"items":["Кармен"]}`))
 		case "/broken-json":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`<html>maintenance</html>`))
-		default:
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"items":["Кармен"]}`))
 		}
 	}))
 	t.Cleanup(srv.Close)
@@ -131,21 +102,19 @@ func TestFetchDocumentFormats(t *testing.T) {
 		name    string
 		path    string
 		format  Format
-		track   string
+		item    string
 		want    []string
 		wantErr bool
 	}{
-		{name: "html detected", path: "/html", track: "a.t", want: []string{"Кармен"}},
-		{name: "json detected", path: "/json", track: "items", want: []string{"Кармен"}},
-		{name: "xml detected", path: "/xml", track: "//item/title", want: []string{"Кармен", "Новорічно-Різдвяний концерт"}},
-		{name: "unknown type fails", path: "/plain-json", track: "items", wantErr: true},
-		{name: "explicit format skips detection", path: "/plain-json", format: FormatJSON, track: "items", want: []string{"Кармен"}},
-		{name: "invalid json fails", path: "/broken-json", track: "items", wantErr: true},
+		{name: "html with text/plain header", path: "/html-as-plain", format: FormatHTML, item: "a.t", want: []string{"Кармен"}},
+		{name: "xml without content-type", path: "/xml-no-header", format: FormatXML, item: "//item/title", want: []string{"Кармен", "Новорічно-Різдвяний концерт"}},
+		{name: "json with text/html header", path: "/json-misleading", format: FormatJSON, item: "items", want: []string{"Кармен"}},
+		{name: "invalid json still fails", path: "/broken-json", format: FormatJSON, item: "items", wantErr: true},
+		{name: "unsupported format fails", path: "/html-as-plain", format: Format("yaml"), item: "a.t", wantErr: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			target := newTestTarget(t, srv.URL+tt.path, tt.track)
-			target.Format = tt.format
+			target := newTestTarget(t, tt.format, srv.URL+tt.path, tt.item)
 			doc, err := fetchDocument(t.Context(), target.Endpoint, target)
 			if (err != nil) != tt.wantErr {
 				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
@@ -153,11 +122,11 @@ func TestFetchDocumentFormats(t *testing.T) {
 			if tt.wantErr {
 				return
 			}
-			got, err := doc.extract(tt.track)
+			items, err := doc.extractItems(target)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(got, tt.want) {
+			if got := valuesOf(items); !slices.Equal(got, tt.want) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})

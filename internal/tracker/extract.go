@@ -1,6 +1,7 @@
 package tracker
 
 import (
+	"cmp"
 	"fmt"
 	"net/url"
 	"strings"
@@ -8,90 +9,59 @@ import (
 
 const fieldSeparator = " | "
 
-// trackedItem is one track_path match.
+var keyEscaper = strings.NewReplacer(`\`, `\\`, "|", `\|`)
+
+// trackedItem is one item_path match.
 type trackedItem struct {
-	// fields holds each track_fields value by its path, empty ones included.
-	// It is set only for targets with item_key.
+	// fields holds every configured field's value by field name, empty ones included.
 	fields map[string]string
-	// key identifies the item across scans: the joined item_key parts, or
-	// value for targets without item_key.
+	// key identifies the item across scans: explicit item_key or generated from tracked fields.
 	key string
-	// value is the record shown in messages.
+	// value is the record shown in messages (displayed fields joined, fallback to key).
 	value string
 	// imageURL is an absolute http(s) URL, empty when the item has no image. It
 	// is never compared or saved: CDN hosts rotate, which would look like changes.
 	imageURL string
 }
 
-// itemQuery selects items and the parts of each item. All paths except path
-// are relative to the matched item.
-type itemQuery struct {
-	path      string
-	imagePath string
-	fields    []string
-	key       []string
-}
-
-func (t *Target) query() itemQuery {
-	return itemQuery{path: t.TrackPath, imagePath: t.ImagePath, fields: t.TrackFields, key: t.ItemKey}
-}
-
 // fieldReader returns the non-empty values at path inside one matched item.
 type fieldReader func(path string) ([]string, error)
 
-// extract returns only the values matching path.
-func (d *document) extract(path string) ([]string, error) {
-	items, err := d.extractItems(&itemQuery{path: path})
+// extractItems returns the matched items in document order, skipping matches
+// where every configured field is empty.
+func (d *document) extractItems(t *Target) ([]trackedItem, error) {
+	switch {
+	case d.html != nil:
+		return d.htmlItems(t)
+	case d.xml != nil:
+		return d.xmlItems(t)
+	default:
+		return d.jsonItems(t)
+	}
+}
+
+// appendItem builds an item from t.Fields.all and appends it to items unless every
+// extracted field is empty.
+func (d *document) appendItem(items []trackedItem, t *Target, read fieldReader) ([]trackedItem, error) {
+	fields, hasValue, err := readFields(t.Fields.all, read)
 	if err != nil {
 		return nil, err
 	}
-	values := make([]string, 0, len(items))
-	for _, item := range items {
-		values = append(values, item.value)
-	}
-	return values, nil
-}
-
-// extractItems returns the matched items in document order, without those that
-// have no value.
-func (d *document) extractItems(q *itemQuery) ([]trackedItem, error) {
-	switch {
-	case d.html != nil:
-		return d.htmlItems(q)
-	case d.xml != nil:
-		return d.xmlItems(q)
-	default:
-		return d.jsonItems(q)
-	}
-}
-
-// appendItem builds an item from ownValue, or from its fields when q has any,
-// and appends it to items unless it is empty.
-func (d *document) appendItem(items []trackedItem, q *itemQuery, ownValue string, read fieldReader) ([]trackedItem, error) {
-	item := trackedItem{value: ownValue}
-	if len(q.fields) > 0 {
-		fields, err := readFields(q.fields, read)
-		if err != nil {
-			return nil, err
-		}
-		item.value = joinRecord(q.fields, fields)
-		if len(q.key) > 0 {
-			item.fields = fields
-		}
-	}
-	if item.value == "" {
+	if !hasValue {
 		return items, nil
 	}
-	item.key = item.value
-	if len(q.key) > 0 {
-		key, err := readKey(q.key, read)
-		if err != nil {
-			return nil, fmt.Errorf("item %q: %w", item.value, err)
-		}
-		item.key = key
+
+	key, err := resolveItemKey(t, fields, read)
+	if err != nil {
+		return nil, fmt.Errorf("item %q: %w", joinDisplay(t.Fields.displayed, fields), err)
 	}
-	if q.imagePath != "" {
-		images, err := read(q.imagePath)
+	item := trackedItem{
+		fields: fields,
+		key:    key,
+		value:  cmp.Or(joinDisplay(t.Fields.displayed, fields), key),
+	}
+	if t.ImagePath != "" {
+		images, err := read(t.ImagePath)
 		if err != nil {
 			return nil, err
 		}
@@ -100,22 +70,39 @@ func (d *document) appendItem(items []trackedItem, q *itemQuery, ownValue string
 	return append(items, item), nil
 }
 
-// readFields reads each path. A path with several values contributes all of
-// them, space-separated.
-func readFields(paths []string, read fieldReader) (map[string]string, error) {
-	fields := make(map[string]string, len(paths))
-	for _, path := range paths {
-		values, err := read(path)
+// readFields reads each configured field once. A path with several values
+// contributes all of them, space-separated.
+func readFields(defs []Field, read fieldReader) (values map[string]string, hasAny bool, err error) {
+	values = make(map[string]string, len(defs))
+	for _, f := range defs {
+		got, err := read(f.Path)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
-		fields[path] = strings.Join(values, " ")
+		joined := strings.Join(got, " ")
+		values[f.Name] = joined
+		hasAny = hasAny || joined != ""
 	}
-	return fields, nil
+	return values, hasAny, nil
 }
 
-// readKey composes the item key. A missing part is an error, because a broken
-// key path would otherwise look like every item being replaced.
+// resolveItemKey reads explicit item_key paths relative to the item. Without
+// them, tracked values in config order define identity: changing one looks
+// like removal plus addition. Including display_only would make caption-only
+// changes trigger those same alerts.
+func resolveItemKey(t *Target, fields map[string]string, read fieldReader) (string, error) {
+	if len(t.ItemKey) > 0 {
+		return readKey(t.ItemKey, read)
+	}
+	parts := make([]string, len(t.Fields.tracked))
+	for i, f := range t.Fields.tracked {
+		parts[i] = fields[f.Name]
+	}
+	return encodeKey(parts), nil
+}
+
+// readKey composes an explicit item_key. A missing part is an error, because a
+// broken key path would otherwise look like every item being replaced.
 func readKey(paths []string, read fieldReader) (string, error) {
 	parts := make([]string, 0, len(paths))
 	for _, path := range paths {
@@ -128,15 +115,29 @@ func readKey(paths []string, read fieldReader) (string, error) {
 		}
 		parts = append(parts, strings.Join(values, " "))
 	}
-	return strings.Join(parts, fieldSeparator), nil
+	return encodeKey(parts), nil
 }
 
-// joinRecord joins the non-empty fields in the order of paths.
-func joinRecord(paths []string, fields map[string]string) string {
-	parts := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if fields[path] != "" {
-			parts = append(parts, fields[path])
+// encodeKey keeps single IDs verbatim. Composite keys keep empty slots so
+// ["A", "", "B"] differs from ["A", "B", ""]. Escaping | distinguishes
+// ["A | B", "C"] from ["A", "B | C"]; doubling \ preserves literal escapes.
+func encodeKey(parts []string) string {
+	if len(parts) == 1 {
+		return parts[0]
+	}
+	escaped := make([]string, len(parts))
+	for i, part := range parts {
+		escaped[i] = keyEscaper.Replace(part)
+	}
+	return strings.Join(escaped, fieldSeparator)
+}
+
+// joinDisplay joins the non-empty displayed fields in config order.
+func joinDisplay(fields []Field, values map[string]string) string {
+	parts := make([]string, 0, len(fields))
+	for _, f := range fields {
+		if v := values[f.Name]; v != "" {
+			parts = append(parts, v)
 		}
 	}
 	return strings.Join(parts, fieldSeparator)

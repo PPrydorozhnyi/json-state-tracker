@@ -31,52 +31,60 @@ func TestExtractItemsImages(t *testing.T) {
 <a class="card" href="https://other.example/2"><b>Two</b></a>
 <a class="card" href="/car/3"><b>Three</b><img data-src="data:image/gif;base64,AA"><img data-src="//cdn.example/3.jpg"></a>`)
 	xml := parseXML(t, `<rss><item><title>One</title><enclosure url="/1.jpg"/></item><item><title>Two</title></item></rss>`)
-	json := []byte(`{"events":[
-		{"id":1,"image":"https://cdn.example/1.jpg","title":"One"},
+	jsonData := []byte(`{"events":[
+		{"id":1,"photos":[{"url":"https://cdn.example/1.jpg"}],"title":"One"},
 		{"id":2,"title":"Two"},
-		{"id":3,"title":"Three","image":null},
-		{"id":4,"title":"Four","image":"/4.jpg"}
+		{"id":3,"title":"Three","photos":[]},
+		{"id":4,"title":"Four","photos":[{"url":"/4.jpg"}]}
 	]}`)
 
 	tests := []struct {
 		name      string
 		doc       document
-		path      string
+		itemPath  string
 		imagePath string
-		fields    []string
+		fields    []Field
 		want      []trackedItem
 	}{
 		{
-			name: "html", doc: document{html: html}, path: ".card", fields: []string{"b", "@href"}, imagePath: "img@data-src",
+			name: "html", doc: document{html: html}, itemPath: ".card", imagePath: "img@data-src",
+			fields: []Field{{Name: "title", Path: "b"}, {Name: "link", Path: "@href"}},
 			want: []trackedItem{
-				{value: "One | https://site.example/car/1", imageURL: "https://cdn.example/1.jpg"},
-				{value: "Two | https://other.example/2"},
-				{value: "Three | https://site.example/car/3", imageURL: "https://cdn.example/3.jpg"},
+				{value: "One | https://site.example/car/1", imageURL: "https://cdn.example/1.jpg", fields: map[string]string{"title": "One", "link": "https://site.example/car/1"}},
+				{value: "Two | https://other.example/2", fields: map[string]string{"title": "Two", "link": "https://other.example/2"}},
+				{value: "Three | https://site.example/car/3", imageURL: "https://cdn.example/3.jpg", fields: map[string]string{"title": "Three", "link": "https://site.example/car/3"}},
 			},
 		},
 		{
-			name: "xml", doc: document{xml: xml}, path: "//item", fields: []string{"title"}, imagePath: "enclosure/@url",
-			want: []trackedItem{{value: "One", imageURL: "https://site.example/1.jpg"}, {value: "Two"}},
+			name: "xml", doc: document{xml: xml}, itemPath: "//item", imagePath: "enclosure/@url",
+			fields: []Field{{Name: "title", Path: "title"}},
+			want: []trackedItem{
+				{value: "One", imageURL: "https://site.example/1.jpg", fields: map[string]string{"title": "One"}},
+				{value: "Two", fields: map[string]string{"title": "Two"}},
+			},
 		},
 		{
-			name: "json key cut from record", doc: document{json: json}, path: "events.#.{id,title,image}", imagePath: "image",
+			name: "json nested image path", doc: document{json: jsonData}, itemPath: "events", imagePath: "photos.0.url",
+			fields: []Field{{Name: "title", Path: "title"}},
 			want: []trackedItem{
-				{value: `{"id":1,"title":"One"}`, imageURL: "https://cdn.example/1.jpg"},
-				{value: `{"id":2,"title":"Two"}`},
-				{value: `{"id":3,"title":"Three"}`},
-				{value: `{"id":4,"title":"Four"}`, imageURL: "https://site.example/4.jpg"},
+				{value: "One", imageURL: "https://cdn.example/1.jpg", fields: map[string]string{"title": "One"}},
+				{value: "Two", fields: map[string]string{"title": "Two"}},
+				{value: "Three", fields: map[string]string{"title": "Three"}},
+				{value: "Four", imageURL: "https://site.example/4.jpg", fields: map[string]string{"title": "Four"}},
 			},
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			tt.doc.base = mustURL(t, "https://site.example/list?page=1")
-			got, err := tt.doc.extractItems(&itemQuery{path: tt.path, fields: tt.fields, imagePath: tt.imagePath})
+			target := &Target{ItemPath: tt.itemPath, ImagePath: tt.imagePath}
+			setTargetFields(target, tt.fields...)
+			got, err := tt.doc.extractItems(target)
 			if err != nil {
 				t.Fatal(err)
 			}
 			for i := range tt.want {
-				tt.want[i].key = tt.want[i].value // no item_key
+				tt.want[i].key = tt.want[i].value
 			}
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Errorf("got  %+v\nwant %+v", got, tt.want)
@@ -84,7 +92,9 @@ func TestExtractItemsImages(t *testing.T) {
 		})
 	}
 
-	if _, err := (&document{xml: xml}).extractItems(&itemQuery{path: "//item", imagePath: "enclosure["}); err == nil {
+	badXML := &Target{ItemPath: "//item", ImagePath: "enclosure["}
+	setTargetFields(badXML, Field{Name: "title", Path: "title"})
+	if _, err := (&document{xml: xml}).extractItems(badXML); err == nil {
 		t.Error("invalid image XPath: expected error")
 	}
 }
@@ -118,18 +128,18 @@ func carTarget(t *testing.T) (target *Target, setCars func(cdnHost string, names
 	}
 	setCars("cdn")
 	srv := staticServer(t, "text/html", body)
-	target = newTestTarget(t, srv.URL, ".card")
-	target.TrackFields = []string{"b"}
+	target = newTestTarget(t, FormatHTML, srv.URL, ".card", Field{Name: "name", Path: "b"})
 	target.ImagePath = "img@data-src"
 	return target, setCars
 }
 
 func TestTrackTargetSendsPhotos(t *testing.T) {
+	store := newFileStore(t.TempDir(), "test")
 	target, setCars := carTarget(t)
 	notifier := &recordingNotifier{}
 	track := func() {
 		t.Helper()
-		if err := trackTarget(t.Context(), target, notifier.notify); err != nil {
+		if err := trackTarget(t.Context(), target, store, notifier.notify); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -149,7 +159,7 @@ func TestTrackTargetSendsPhotos(t *testing.T) {
 	if len(notifier.messages) != 3 {
 		t.Errorf("changed CDN host sent messages: %q", notifier.messages[3:])
 	}
-	if got := savedValues(t, target); !slices.Equal(got, []string{"a", "b"}) {
+	if got := savedValues(t, store); !slices.Equal(got, []string{"a", "b"}) {
 		t.Errorf("state = %q", got)
 	}
 
@@ -165,18 +175,19 @@ func TestTrackTargetSendsPhotos(t *testing.T) {
 }
 
 func TestTrackTargetBaselineListsItemsAndNeedsDelivery(t *testing.T) {
+	store := newFileStore(t.TempDir(), "test")
 	target, setItems := jsonTarget(t)
 	setItems(`"a","b"`)
 	notifier := &recordingNotifier{isFailing: true}
-	if err := trackTarget(t.Context(), target, notifier.notify); err == nil {
+	if err := trackTarget(t.Context(), target, store, notifier.notify); err == nil {
 		t.Error("expected error when the baseline can't be sent")
 	}
-	if _, err := os.Stat(target.statePath); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(store.statePath); !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("baseline saved without delivery: %v", err)
 	}
 
 	notifier.isFailing = false
-	if err := trackTarget(t.Context(), target, notifier.notify); err != nil {
+	if err := trackTarget(t.Context(), target, store, notifier.notify); err != nil {
 		t.Fatal(err)
 	}
 	if len(notifier.messages) != 1 || !strings.HasSuffix(notifier.messages[0], "\n\n  a\n  b\n") {
@@ -184,32 +195,21 @@ func TestTrackTargetBaselineListsItemsAndNeedsDelivery(t *testing.T) {
 	}
 }
 
-func TestTargetIsEnabledByDefault(t *testing.T) {
-	for field, want := range map[string]bool{"": true, `,"enabled":true`: true, `,"enabled":false`: false} {
-		targets, err := parseTargets([]byte(`[{"name":"a","endpoint":"https://e.com","track_path":"x"`+field+`}]`), noSecrets)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := targets[0].isEnabled(); got != want {
-			t.Errorf("%q: isEnabled = %v, want %v", field, got, want)
-		}
-	}
-}
-
-func TestDisabledTargetIsSkipped(t *testing.T) {
-	targets, err := parseTargets([]byte(`[{"name":"off","endpoint":"http://127.0.0.1:0/","track_path":"x","enabled":false,"headers":{"Cookie":"${GONE}"}}]`), noSecrets)
+func TestDisabledTargetIsSkippedAndValidated(t *testing.T) {
+	raw := `[{"name":"off","endpoint":"http://127.0.0.1:0/","format":"html","item_path":"x","fields":[{"name":"t","path":"."}],"enabled":false,"headers":{"Cookie":"${GONE}"}}]`
+	targets, err := parseTargets([]byte(raw), noSecrets)
 	if err != nil {
 		t.Fatalf("missing secret of a disabled target: %v", err)
 	}
-	targets[0].statePath = t.TempDir() + "/off.json"
+	dir := t.TempDir()
 	notifier := &recordingNotifier{}
-	if err := runTargets(t.Context(), targets, notifier.notify, nil); err != nil {
+	if err := runTargets(t.Context(), targets, dir, notifier.notify, nil); err != nil {
 		t.Errorf("disabled target was run: %v", err)
 	}
-	if _, err := os.Stat(targets[0].statePath); len(notifier.messages) != 0 || !errors.Is(err, fs.ErrNotExist) {
+	if _, err := os.Stat(newFileStore(dir, "off").statePath); len(notifier.messages) != 0 || !errors.Is(err, fs.ErrNotExist) {
 		t.Errorf("messages = %q, state err = %v", notifier.messages, err)
 	}
-	if _, err := parseTargets([]byte(`[{"name":"off","endpoint":"http://e.com","enabled":false}]`), noSecrets); err == nil {
+	if _, err := parseTargets([]byte(`[{"name":"off","endpoint":"http://e.com","format":"html","enabled":false}]`), noSecrets); err == nil {
 		t.Error("disabled target must still be validated")
 	}
 }
@@ -243,7 +243,7 @@ func respond(status int, body string) func(http.ResponseWriter) {
 	}
 }
 
-func TestTelegramSendPhoto(t *testing.T) {
+func TestTelegramSendPhotoAndRateLimit(t *testing.T) {
 	photo := message{text: "caption", photoURL: "https://cdn/1.jpg"}
 	badPhoto := respond(http.StatusBadRequest, `{"description":"failed to get HTTP URL content"}`)
 
@@ -282,32 +282,18 @@ func TestTelegramSendPhoto(t *testing.T) {
 			t.Errorf("err = %v, calls = %d, want error after 1 call", err, len(*calls))
 		}
 	})
-}
-
-func TestTelegramRateLimit(t *testing.T) {
-	tg, calls := scriptedTelegram(t, respond(http.StatusTooManyRequests, `{"parameters":{"retry_after":1}}`))
-	start := time.Now()
-	if err := tg.send(t.Context(), message{text: "hi"}); err != nil {
-		t.Fatal(err)
-	}
-	if len(*calls) != 2 || time.Since(start) < time.Second {
-		t.Errorf("calls = %d after %v, want retry after 1s", len(*calls), time.Since(start))
-	}
-
-	tg, calls = scriptedTelegram(t, respond(http.StatusTooManyRequests, `{"parameters":{"retry_after":3600}}`))
-	if err := tg.send(t.Context(), message{text: "hi"}); err == nil || len(*calls) != 1 {
-		t.Errorf("err = %v, calls = %d, want immediate failure on a long ban", err, len(*calls))
-	}
-}
-
-func TestValidateImagePath(t *testing.T) {
-	target := validTarget()
-	target.Format, target.ImagePath = FormatHTML, "img"
-	if err := target.validate(); err == nil || !strings.Contains(err.Error(), "image_path") {
-		t.Errorf("html image_path without @attr: err = %v", err)
-	}
-	target.ImagePath = "img@src"
-	if err := target.validate(); err != nil {
-		t.Errorf("unexpected error %v", err)
-	}
+	t.Run("rate limit retries then rejects long ban", func(t *testing.T) {
+		tg, calls := scriptedTelegram(t, respond(http.StatusTooManyRequests, `{"parameters":{"retry_after":1}}`))
+		start := time.Now()
+		if err := tg.send(t.Context(), message{text: "hi"}); err != nil {
+			t.Fatal(err)
+		}
+		if len(*calls) != 2 || time.Since(start) < time.Second {
+			t.Errorf("calls = %d after %v, want retry after 1s", len(*calls), time.Since(start))
+		}
+		tg, calls = scriptedTelegram(t, respond(http.StatusTooManyRequests, `{"parameters":{"retry_after":3600}}`))
+		if err := tg.send(t.Context(), message{text: "hi"}); err == nil || len(*calls) != 1 {
+			t.Errorf("err = %v, calls = %d, want immediate failure on a long ban", err, len(*calls))
+		}
+	})
 }

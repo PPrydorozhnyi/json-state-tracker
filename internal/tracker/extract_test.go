@@ -32,66 +32,59 @@ func TestExtractHTML(t *testing.T) {
 	doc := parseHTML(t, operaPage(decemberCards...))
 
 	tests := []struct {
-		name string
-		path string
-		want []string
+		name   string
+		path   string
+		fields []string
+		want   []string
 	}{
 		{
-			name: "text keeps document order and duplicates",
-			path: titlePath,
-			want: []string{"Концерт до Дня Святого Миколая", "Чарівна флейта", "Новорічно-Різдвяний концерт", "Новорічно-Різдвяний концерт", "Різдвяний концерт"},
+			name:   "dot reads matched text",
+			path:   titlePath,
+			fields: []string{"."},
+			want:   []string{"Концерт до Дня Святого Миколая", "Чарівна флейта", "Новорічно-Різдвяний концерт", "Новорічно-Різдвяний концерт", "Різдвяний концерт"},
 		},
 		{
-			name: "attribute",
-			path: ".bay a@href",
-			want: []string{"https://widget.example/1", "https://widget.example/1", "https://widget.example/1", "https://widget.example/1"},
+			name:   "container attribute",
+			path:   ".bay a",
+			fields: []string{"@href"},
+			want:   []string{"https://widget.example/1", "https://widget.example/1", "https://widget.example/1", "https://widget.example/1"},
 		},
 		{
-			name: "name filter and on-sale filter",
-			path: `.right_part:has(.bay a:containsOwn("Придбати квиток")) .title a:matches((?i)концерт)`,
-			want: []string{"Концерт до Дня Святого Миколая", "Новорічно-Різдвяний концерт", "Новорічно-Різдвяний концерт"},
+			name:   "name filter and on-sale filter",
+			path:   `.right_part:has(.bay a:containsOwn("Придбати квиток")) .title a:matches((?i)концерт)`,
+			fields: []string{"."},
+			want:   []string{"Концерт до Дня Святого Миколая", "Новорічно-Різдвяний концерт", "Новорічно-Різдвяний концерт"},
 		},
-		{
-			name: "no match",
-			path: ".missing",
-			want: nil,
-		},
+		{name: "no match", path: ".missing", fields: []string{"."}, want: nil},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := extractHTML(doc, tt.path, nil); !slices.Equal(got, tt.want) {
+			if got := extractHTML(doc, tt.path, tt.fields); !slices.Equal(got, tt.want) {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestExtractHTMLSkipsEmptyValues(t *testing.T) {
+func TestExtractHTMLSkipsEmptyAndNormalizesWhitespace(t *testing.T) {
 	doc := parseHTML(t, `<a class="t">  </a><a class="t" href="">x</a><a class="t" href="/y">y</a>`)
-
-	if got, want := extractHTML(doc, "a.t", nil), []string{"x", "y"}; !slices.Equal(got, want) {
+	if got, want := extractHTML(doc, "a.t", []string{"."}), []string{"x", "y"}; !slices.Equal(got, want) {
 		t.Errorf("text: got %q, want %q", got, want)
 	}
-	if got, want := extractHTML(doc, "a.t@href", nil), []string{"/y"}; !slices.Equal(got, want) {
+	if got, want := extractHTML(doc, "a.t", []string{"@href"}), []string{"/y"}; !slices.Equal(got, want) {
 		t.Errorf("attr: got %q, want %q", got, want)
 	}
-}
 
-func TestExtractHTMLNormalizesWhitespace(t *testing.T) {
 	compact := parseHTML(t, `<a class="t">Новорічно-Різдвяний концерт</a>`)
 	reindented := parseHTML(t, "<a class=\"t\">\n\t  Новорічно-Різдвяний\n\t  концерт\n</a>")
-
-	if got, want := extractHTML(reindented, "a.t", nil), extractHTML(compact, "a.t", nil); !slices.Equal(got, want) {
+	if got, want := extractHTML(reindented, "a.t", []string{"."}), extractHTML(compact, "a.t", []string{"."}); !slices.Equal(got, want) {
 		t.Errorf("reindented markup: got %q, want %q", got, want)
 	}
 }
 
-func TestExtractHTMLWithFields(t *testing.T) {
+func TestExtractHTMLCompositeRecord(t *testing.T) {
 	doc := parseHTML(t, operaPage(decemberCards...))
-	fields := []string{".date", ".row_date b:first-of-type", ".title a"}
-
-	got := extractHTML(doc, ".item:has(.bay a):has(.title a:matches((?i)концерт))", fields)
-
+	got := extractHTML(doc, ".item:has(.bay a):has(.title a:matches((?i)концерт))", []string{".date", ".row_date b:first-of-type", ".title a"})
 	want := []string{
 		"06/12 | 15:00 | Концерт до Дня Святого Миколая",
 		"19/12 | 15:00 | Новорічно-Різдвяний концерт",
@@ -100,18 +93,8 @@ func TestExtractHTMLWithFields(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("got %q, want %q", got, want)
 	}
-	if len(itemsOf(got...)) != 3 {
-		t.Error("repeated title on two dates must stay two distinct records")
-	}
-}
 
-func TestComposeRecord(t *testing.T) {
-	doc := parseHTML(t, `<div class="card">
-  <span class="date">19/12</span>
-  <span class="tag">gala</span><span class="tag">new year</span>
-  <a class="title" href="/gala">Gala</a>
-</div>`)
-
+	cardDoc := parseHTML(t, `<div class="card"><span class="date">19/12</span><span class="tag">gala</span><span class="tag">new year</span><a class="title" href="/gala">Gala</a></div><div class="card"></div>`)
 	tests := []struct {
 		name   string
 		want   string
@@ -121,52 +104,34 @@ func TestComposeRecord(t *testing.T) {
 		{name: "multi-element field space-joined", fields: []string{".tag"}, want: "gala new year"},
 		{name: "attribute field", fields: []string{".title@href"}, want: "/gala"},
 		{name: "missing field skipped", fields: []string{".date", ".missing", ".title"}, want: "19/12 | Gala"},
-		{name: "all fields missing", fields: []string{".missing"}, want: ""},
+		{name: "all fields missing skipped", fields: []string{".missing"}, want: ""},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := strings.Join(extractHTML(doc, ".card", tt.fields), "\n"); got != tt.want {
+			if got := strings.Join(extractHTML(cardDoc, ".card", tt.fields), "\n"); got != tt.want {
 				t.Errorf("got %q, want %q", got, tt.want)
 			}
 		})
 	}
 }
 
-func TestExtractHTMLWithFieldsSkipsEmptyRecords(t *testing.T) {
-	doc := parseHTML(t, `<div class="card"><span class="date">1</span></div><div class="card"></div>`)
-
-	if got, want := extractHTML(doc, ".card", []string{".date"}), []string{"1"}; !slices.Equal(got, want) {
-		t.Errorf("got %q, want %q", got, want)
-	}
-}
-
-func TestExtractJSON(t *testing.T) {
+func TestExtractJSONAndDot(t *testing.T) {
 	data := []byte(`{"events":[
 		{"id":1,"event_date":"2026-12-19","title":"New Year Gala"},
 		{"id":2,"event_date":"2026-12-20","title":"New Year Gala"}
-	]}`)
+	],"tags":["a","b"]}`)
 
-	tests := []struct {
-		path string
-		want []string
-	}{
-		{path: "events.#.title", want: []string{"New Year Gala", "New Year Gala"}},
-		{path: "events.#.id", want: []string{"1", "2"}},
-		{
-			path: "events.#.{event_date,title}",
-			want: []string{
-				`{"event_date":"2026-12-19","title":"New Year Gala"}`,
-				`{"event_date":"2026-12-20","title":"New Year Gala"}`,
-			},
-		},
-		{path: "missing.#.x", want: nil},
+	if got, want := extractJSON(data, "tags", []string{"."}), []string{"a", "b"}; !slices.Equal(got, want) {
+		t.Errorf("dot scalar: got %q, want %q", got, want)
 	}
-	for _, tt := range tests {
-		t.Run(tt.path, func(t *testing.T) {
-			if got := extractJSON(data, tt.path); !slices.Equal(got, tt.want) {
-				t.Errorf("got %q, want %q", got, tt.want)
-			}
-		})
+	if got, want := extractJSON(data, "events", []string{"event_date", "title"}), []string{"2026-12-19 | New Year Gala", "2026-12-20 | New Year Gala"}; !slices.Equal(got, want) {
+		t.Errorf("object fields: got %q, want %q", got, want)
+	}
+	if got, want := extractJSON(data, "events.#.title", []string{"."}), []string{"New Year Gala", "New Year Gala"}; !slices.Equal(got, want) {
+		t.Errorf("dot string array: got %q, want %q", got, want)
+	}
+	if got := extractJSON(data, "missing", []string{"."}); len(got) != 0 {
+		t.Errorf("missing: got %q", got)
 	}
 }
 
@@ -202,7 +167,7 @@ func parseXML(t *testing.T, data string) *xmlquery.Node {
 	return doc
 }
 
-func TestExtractXML(t *testing.T) {
+func TestExtractXMLAndDot(t *testing.T) {
 	rss := parseXML(t, rssFeed)
 	atom := parseXML(t, atomFeed)
 
@@ -213,9 +178,8 @@ func TestExtractXML(t *testing.T) {
 		fields []string
 		want   []string
 	}{
-		{name: "rss titles normalized", doc: rss, path: "//item/title", want: []string{"Кармен", "Новорічно-Різдвяний концерт"}},
-		{name: "rss link element text", doc: rss, path: "//item/link", want: []string{"https://opera.example/karmen", "https://opera.example/gala"}},
-		{name: "atom attribute", doc: atom, path: "//entry/link/@href", want: []string{"https://example.com/1", "https://example.com/2"}},
+		{name: "dot reads rss title", doc: rss, path: "//item/title", fields: []string{"."}, want: []string{"Кармен", "Новорічно-Різдвяний концерт"}},
+		{name: "dot reads atom attribute", doc: atom, path: "//entry/link/@href", fields: []string{"."}, want: []string{"https://example.com/1", "https://example.com/2"}},
 		{
 			name:   "rss composite record",
 			doc:    rss,
@@ -226,7 +190,7 @@ func TestExtractXML(t *testing.T) {
 				"Sat, 20 Dec 2026 17:00:00 +0200 | Новорічно-Різдвяний концерт",
 			},
 		},
-		{name: "no match", doc: rss, path: "//missing", want: []string{}},
+		{name: "no match", doc: rss, path: "//missing", fields: []string{"."}, want: []string{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -239,13 +203,40 @@ func TestExtractXML(t *testing.T) {
 			}
 		})
 	}
-}
-
-func TestExtractXMLInvalidXPath(t *testing.T) {
-	if _, err := extractXML(parseXML(t, rssFeed), "//item[", nil); err == nil {
+	if _, err := extractXML(rss, "//item[", []string{"."}); err == nil {
 		t.Error("expected error for invalid XPath")
 	}
-	if _, err := extractXML(parseXML(t, rssFeed), "//item", []string{"title["}); err == nil {
+	if _, err := extractXML(rss, "//item", []string{"title["}); err == nil {
 		t.Error("expected error for invalid field XPath")
+	}
+}
+
+func TestEncodeKeyPreservesSingleAndEscapesComposite(t *testing.T) {
+	if got := encodeKey([]string{"32175744"}); got != "32175744" {
+		t.Errorf("single ID = %q", got)
+	}
+	if got := encodeKey([]string{"a | b"}); got != "a | b" {
+		t.Errorf("single value with pipe = %q", got)
+	}
+	a := encodeKey([]string{"a | b", "c"})
+	b := encodeKey([]string{"a", "b | c"})
+	if a == b {
+		t.Errorf("boundary collision: both encoded to %q", a)
+	}
+	c := encodeKey([]string{"a", "", "b"})
+	d := encodeKey([]string{"a", "b", ""})
+	if c == d {
+		t.Errorf("empty position collision: both encoded to %q", c)
+	}
+	e := encodeKey([]string{`x\`, "y"})
+	f := encodeKey([]string{"x", `\y`})
+	if e == f {
+		t.Errorf("backslash collision: both encoded to %q", e)
+	}
+}
+
+func TestNormalizeSpaceReplacesInvalidUTF8(t *testing.T) {
+	if got := normalizeSpace("a\xff  b"); got != "a\uFFFD b" {
+		t.Errorf("got %q", got)
 	}
 }

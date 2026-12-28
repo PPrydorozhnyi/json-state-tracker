@@ -24,14 +24,14 @@ func Run(ctx context.Context) error {
 		tg.sendDetached(ctx, fmt.Sprintf("Bad config: %v", err))
 		return fmt.Errorf("bad config: %w", err)
 	}
-	return runTargets(ctx, targets, tg.send, tg.sendDetached)
+	return runTargets(ctx, targets, stateDir, tg.send, tg.sendDetached)
 }
 
-func runTargets(ctx context.Context, targets []Target, notify notifyFunc, report func(context.Context, string)) error {
+func runTargets(ctx context.Context, targets []Target, dir string, notify notifyFunc, report func(context.Context, string)) error {
 	var errs []error
 	for i := range targets {
 		t := &targets[i]
-		if !t.isEnabled() {
+		if !t.Enabled {
 			t.logf("disabled, skipping")
 			continue
 		}
@@ -39,7 +39,7 @@ func runTargets(ctx context.Context, targets []Target, notify notifyFunc, report
 			errs = append(errs, fmt.Errorf("%s: skipped: %w", t.Name, ctx.Err()))
 			continue
 		}
-		if err := trackTarget(ctx, t, notify); err != nil {
+		if err := trackTarget(ctx, t, newFileStore(dir, t.Name), notify); err != nil {
 			t.logf("%v", err)
 			report(ctx, fmt.Sprintf("[%s] %v", t.Name, err))
 			errs = append(errs, fmt.Errorf("%s: %w", t.Name, err))
