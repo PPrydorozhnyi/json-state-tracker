@@ -1,5 +1,7 @@
 # State Tracker
 
+![healthchecks.io](https://healthchecks.io/badge/147529ca-6c84-4ab9-9aec-ca8965/uWxI2H-n-2.svg)
+
 A lightweight tool that polls JSON APIs, HTML pages or XML feeds, extracts named fields from matching items, and sends a Telegram notification when items are added, removed or changed. One run can track several completely different sites.
 
 Works anywhere: run it locally with cron, launchd, Task Scheduler, or any other scheduler — or fork this repo and let GitHub Actions handle it for free.
