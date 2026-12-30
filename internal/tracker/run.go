@@ -24,7 +24,10 @@ func Run(ctx context.Context) error {
 		tg.sendDetached(ctx, fmt.Sprintf("Bad config: %v", err))
 		return fmt.Errorf("bad config: %w", err)
 	}
-	return runTargets(ctx, targets, stateDir, tg.send, tg.sendDetached)
+	err = runTargets(ctx, targets, stateDir, tg.send, tg.sendDetached)
+	// Liveness measures a completed scan, not the health of individual targets.
+	heartbeat(ctx, os.Getenv("HEALTHCHECKS_URL"))
+	return err
 }
 
 func runTargets(ctx context.Context, targets []Target, dir string, notify notifyFunc, report func(context.Context, string)) error {

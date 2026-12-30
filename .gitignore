@@ -52,4 +52,9 @@ go.work.sum
 
 # env file
 .env
+/.local/
+secrets.json
+__pycache__/
+.terraform/
+*.tfstate*
 

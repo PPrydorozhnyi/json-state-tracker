@@ -3,21 +3,24 @@ name: Poll endpoint
 # Off-minute on purpose: top-of-six schedules are GitHub's busiest slot
 # and get delayed or dropped.
 on:
-#  schedule:
-#    - cron: '17 */6 * * *'
-  # Apply configuration changes right away. State commits can't loop: state/ is
-  # not listed, and pushes made with GITHUB_TOKEN don't start workflows.
-  push:
-    branches: [ main ]
-    paths:
-      - targets.json
-      - .github/workflows/poll.yml
+  #  schedule:
+  #    # Off-minute on purpose: top-of-six schedules are GitHub's busiest slot
+  #    # and get delayed or dropped.
+  #    - cron: '17 */6 * * *'
+  #  # Apply configuration changes right away. State commits can't loop: state/ is
+  #  # not listed, and pushes made with GITHUB_TOKEN don't start workflows.
+  #  push:
+  #    branches: [ main ]
+  #    paths:
+  #      - targets.json
+  #      - .github/workflows/poll.yml
+  # Termux owns scheduled polling. GitHub is a manual fallback with separate state.
   workflow_dispatch:
 
 permissions:
   contents: write
 
-# Manual and scheduled runs must not overlap, otherwise both commit
+# Manual runs must not overlap, otherwise both commit
 # state/ and one push is rejected.
 concurrency:
   group: poll
@@ -76,17 +79,3 @@ jobs:
             git pull --rebase
             git push
           }
-
-      - name: Keepalive
-        # GitHub disables scheduled workflows after 60 days without repository
-        # activity, and state commits happen only when something changes.
-        if: success() || failure()
-        env:
-          KEEPALIVE_DAYS: ${{ vars.KEEPALIVE_DAYS || '14' }}
-        run: |
-          idle_days=$(( ( $(date +%s) - $(git log -1 --format=%ct) ) / 86400 ))
-          if [ "$idle_days" -ge "$KEEPALIVE_DAYS" ]; then
-            git commit --allow-empty -m "keepalive"
-            git pull --rebase
-            git push
-          fi

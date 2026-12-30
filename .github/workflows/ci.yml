@@ -2,15 +2,22 @@ name: CI
 
 on:
   push:
-    # Only code needs CI. Configuration changes start Poll instead, which
-    # validates targets.json before fetching anything.
+    # Deployment-only changes skip Go CI. Target changes trigger Poll instead.
     paths-ignore:
+      - 'bin/android-armv7/**'
+      - 'deploy/**'
+      - 'scripts/**'
+      - 'infra/**'
       - 'state/**'
       - '**.md'
       - targets.json
       - .github/workflows/poll.yml
   pull_request:
     paths-ignore:
+      - 'bin/android-armv7/**'
+      - 'deploy/**'
+      - 'scripts/**'
+      - 'infra/**'
       - 'state/**'
       - '**.md'
       - targets.json
@@ -53,3 +60,83 @@ jobs:
       # ./... also proves the cmd/ helper scripts still compile.
       - name: Vet and test
         run: go vet ./... && go test -race ./...
+
+  android-armv7:
+    needs: [lint, test]
+    if: github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Build Termux poller for Android 9 (API 28, armeabi-v7a)
+        env:
+          GOOS: android
+          GOARCH: arm
+          GOARM: '7'
+          CGO_ENABLED: '1'
+        run: |
+          set -euo pipefail
+          # Android ARM32 requires external linking. Use the hosted runner's NDK.
+          export CC="${ANDROID_NDK_HOME:?}/toolchains/llvm/prebuilt/linux-x86_64/bin/armv7a-linux-androideabi28-clang"
+          test -x "$CC"
+          go build -buildvcs=false -trimpath -ldflags="-s -w" -o dist/poller .
+          cd dist
+          file poller
+          readelf -h poller | grep -E 'Machine:[[:space:]]+ARM$'
+          readelf -l poller | grep -F 'Requesting program interpreter: /system/bin/linker]'
+          sha256sum poller > poller.sha256
+
+      - name: Upload binary and checksum
+        uses: actions/upload-artifact@v7
+        with:
+          name: poller-android-armv7-${{ github.sha }}
+          path: |
+            dist/poller
+            dist/poller.sha256
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-android:
+    needs: android-armv7
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: poller-android-armv7-${{ github.sha }}
+          path: bin/android-armv7
+
+      - name: Commit verified executable without overwriting newer source
+        run: |
+          set -euo pipefail
+          cd bin/android-armv7
+          sha256sum -c poller.sha256
+          chmod 755 poller
+          git add -- poller poller.sha256
+          git diff --cached --quiet && exit 0
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "build: Update Android ARMv7 poller for ${GITHUB_SHA::12}"
+          cd ../..
+          # Poll can commit state during a build. Rebase only when build inputs still match.
+          git fetch --no-tags origin main
+          if ! git diff --quiet "$GITHUB_SHA" FETCH_HEAD -- '*.go' go.mod go.sum .github/workflows/ci.yml; then
+            echo "::notice::Newer build inputs on main; skipping stale executable"
+            exit 0
+          fi
+          git rebase FETCH_HEAD
+          git push origin HEAD:main

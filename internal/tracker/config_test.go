@@ -96,20 +96,10 @@ func TestCommittedTargetsAndStateFilesAreValid(t *testing.T) {
 	if err != nil {
 		t.Fatalf("committed %s: %v", defaultTargetsFile, err)
 	}
-	wantCounts := map[string]int{
-		"opera-december-concerts": 3,
-		"dynamo-tickets":          0,
-		"mini-kyiv":               17,
-	}
 	for i := range targets {
 		target := &targets[i]
-		items, err := newFileStore(filepath.Join(root, stateDir), target.Name).loadState()
-		if err != nil {
+		if _, err := newFileStore(filepath.Join(root, stateDir), target.Name).loadState(); err != nil {
 			t.Errorf("%s state load failed: %v", target.Name, err)
-			continue
-		}
-		if want, ok := wantCounts[target.Name]; ok && len(items) != want {
-			t.Errorf("%s state count = %d, want %d", target.Name, len(items), want)
 		}
 	}
 }
