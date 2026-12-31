@@ -28,6 +28,8 @@ Control polling:
                          Requires paused service and no import marker. Stop to exit.
 
 Manage data:
+  targets sync           Replace targets.json for the next scan. No binary upload.
+  config sync            Apply deploy/termux/config.env (interval and log limits).
   secrets sync           Replace phone secrets from .local/secrets.json (mode 600).
                          Effective next scan. No merge: omitted secrets are removed.
   backup                 Save website snapshots and pending guards to a private
@@ -106,6 +108,19 @@ case "${1:-}" in
             exit 2
         }
         phone clear-history
+        ;;
+    targets|config)
+        [[ $# == 2 && $2 == sync ]] || { echo "Use $1 sync" >&2; exit 2; }
+        file=targets.json
+        if [[ $1 == config ]]; then
+            file=deploy/termux/config.env
+        fi
+        # Send the helper as shell-quoted code so older phone releases need
+        # no upgrade. Keep file contents on stdin, never in the command line.
+        # A digest also catches a truncated stream that happens to parse.
+        helper=$(python3 -c 'import shlex, sys; print(shlex.quote(sys.stdin.read()))' < scripts/sync_release.py)
+        digest=$(shasum -a 256 < "$file")
+        checked_remote "python -c $helper $1 ${digest%% *}" < "$file"
         ;;
     secrets)
         [[ ${2:-} == sync ]] || { echo "Use secrets sync" >&2; exit 2; }

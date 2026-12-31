@@ -102,7 +102,7 @@ class HelpTest(unittest.TestCase):
         commands = {
             "poller.sh": ("status", "resources start", "resources capture", "resources history",
                           "resources stop", "history", "logs", "start", "stop", "run", "fixture",
-                          "secrets sync", "backup", "import ARCHIVE", "clear-history --yes",
+                          "targets sync", "config sync", "secrets sync", "backup", "import ARCHIVE", "clear-history --yes",
                           "clear-snapshots --yes"),
             "deploy.sh": ("--binary", "--native"),
         }

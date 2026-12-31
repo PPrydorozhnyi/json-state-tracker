@@ -804,8 +804,25 @@ on the phone, separate from poll execution history. Restart the measurement
 after reboot or supervisor restart. For a 24-hour comparison, run `resources stop`
 before changing versions, then `resources start` on the new version.
 
-Edit [deploy/termux/config.env](deploy/termux/config.env) and rerun
-`./scripts/deploy.sh` to change `POLL_INTERVAL_MINUTES` (30), `LOG_MAX_BYTES`
+### Update phone targets or settings
+
+After initial deployment, edit the local file and run the matching command:
+
+```sh
+./scripts/poller.sh targets sync  # targets.json
+./scripts/poller.sh config sync   # deploy/termux/config.env
+```
+
+Each replaces one whole file, not a merge. No commit, binary transfer or
+manual restart needed. Sync while idle; retry if busy. The phone reuses its
+installed executable and scripts, keeps snapshots and secrets, and preserves
+paused state. New targets apply on the next scan. Sync new secrets first.
+Sync checks target structure and installed secret references; the Go poller
+checks the full schema at scan time. A full `./scripts/deploy.sh` still
+ships both files from your checkout.
+
+Edit [deploy/termux/config.env](deploy/termux/config.env) to change
+`POLL_INTERVAL_MINUTES` (30), `LOG_MAX_BYTES`
 (1048576 per file), or `LOG_BACKUPS` (5 rotated files). Update the external
 check separately. Missed intervals are skipped, concurrent polls blocked, and
 scans terminated after five minutes plus shutdown grace. Logs live under
