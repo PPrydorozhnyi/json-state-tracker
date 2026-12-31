@@ -644,8 +644,14 @@ works but batch mode fails, check the username, public key installation and
 SSH agent. If the IP changes, update `HostName` and verify the fingerprint
 again. Never bypass a host-key warning.
 
-If `status` reports **No route to host**, the Mac couldn't reach the phone
-before SSH authentication. `UNKNOWN` does not mean the poller stopped. Retry
+For an idle phone the scripts allow a 45-second SSH connection timeout and
+up to three connection attempts. OpenSSH retries connection setup only, not
+remote commands. Keepalives apply only after a connection is established.
+
+If `status` reports **No route to host** or **connect to host … Operation timed out**,
+the Mac couldn't reach the phone before SSH authentication. `UNKNOWN` does
+not mean the poller stopped. Successful outbound polls don't prove the phone
+is reachable from the LAN. Retry `./scripts/poller.sh status`
 from the same terminal. Check the phone's current Wi-Fi IP against `HostName`
 in `.local/phone.ssh`, then run `route -n get PHONE_IP` and `arp -n PHONE_IP`
 on the Mac (replace `PHONE_IP` with the address). Check for VPN routing or
@@ -761,6 +767,11 @@ the workflow is manual-only. Reconcile secrets and targets before running it.
 
 ### Operations and tuning
 
+Run `./scripts/poller.sh help` for phone controls and `./scripts/deploy.sh help`
+for build options. Both work offline without SSH configuration. `-h` and
+`--help` are aliases. For the proposed replacement of the Python supervisor,
+see the [Termux Go migration plan](docs/termux-go-migration.md).
+
 Run `./scripts/poller.sh run` for one immediate poll without changing the schedule.
 It respects fixture mode and refuses
 overlapping runs. Outside fixture mode it can send notifications even while paused.
@@ -770,6 +781,28 @@ Use `./scripts/poller.sh` with `start`, `stop`, `run`, `status`, `history`
 SSH failure from paused, waiting, active, failed and overdue. Times are UTC.
 Stopping disables automatic startup across reboots and releases. The boot hook
 still acquires a wake lock and starts SSH. Android may require first unlock.
+
+`status` also shows the SSH listener PID and uptime from runit. This measures
+the current server process, not the login session or continuous Wi-Fi availability.
+
+To compare supervisor costs, take two samples while `status` shows `WAITING`:
+
+```sh
+./scripts/poller.sh resources start  # Replace ~/.state-tracker/resources.json on phone
+./scripts/poller.sh resources        # Preview anytime without saving
+./scripts/poller.sh resources capture # Save an intermediate report; repeat as needed
+./scripts/poller.sh resources stop    # Save final report and clear baseline, not polling
+./scripts/poller.sh resources history # Show saved reports even after stop or reboot
+```
+
+No background monitoring or redeploy needed. The report uses actual elapsed
+time, separates supervisor CPU from completed children (including Go scans),
+and shows start/end supervisor RSS, not peak memory or battery usage.
+Each report compares against the same `start`, not the previous capture.
+UTC-stamped reports accumulate in `~/.state-tracker/resources-history.txt`
+on the phone, separate from poll execution history. Restart the measurement
+after reboot or supervisor restart. For a 24-hour comparison, run `resources stop`
+before changing versions, then `resources start` on the new version.
 
 Edit [deploy/termux/config.env](deploy/termux/config.env) and rerun
 `./scripts/deploy.sh` to change `POLL_INTERVAL_MINUTES` (30), `LOG_MAX_BYTES`
